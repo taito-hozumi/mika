@@ -1,0 +1,123 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mika"
+version = "0.0.1"
+description = "Local voice memory for Apple Silicon Macs"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+keywords = ["voice", "transcription", "search", "mcp", "local-first"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/taito-hozumi/mika"
+Repository = "https://github.com/taito-hozumi/mika"
+Issues = "https://github.com/taito-hozumi/mika/issues"
+
+[project.scripts]
+mika = "mika.cli:main"
+
+[project.optional-dependencies]
+mcp = [
+    "mcp>=2.3,<3",
+]
+# Local ONNX embeddings and reranking. Never add torch, transformers or sentence-transformers.
+search = [
+    "numpy>=1.26",
+    "onnxruntime>=1.20",
+    "tokenizers>=0.20",
+]
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[tool.uv]
+# The build backend is resolved outside uv.lock. Pin it so every checkout builds the same way.
+build-constraint-dependencies = ["hatchling==1.33.0"]
+
+[tool.hatch.build.targets.wheel]
+include = [
+    "/mika/__init__.py",
+    "/mika/__main__.py",
+    "/mika/agent_logs.py",
+    "/mika/audio.py",
+    "/mika/cli.py",
+    "/mika/config.py",
+    "/mika/db.py",
+    "/mika/embeddings.py",
+    "/mika/ingest.py",
+    "/mika/mcp_server.py",
+    "/mika/onnx_backend.py",
+    "/mika/retention.py",
+    "/mika/search.py",
+    "/mika/storage.py",
+    "/mika/transcription.py",
+    "/mika/vector_snapshot.py",
+]
+
+[tool.hatch.build.targets.sdist]
+# List public files explicitly. The build may run in a checkout containing local data
+# or from an unpacked sdist without Git metadata.
+include = [
+    "/.gitignore",
+    "/AGENTS.md",
+    "/CLAUDE.md",
+    "/LICENSE",
+    "/README.ja.md",
+    "/README.md",
+    "/docs/roadmap.md",
+    "/mika/__init__.py",
+    "/mika/__main__.py",
+    "/mika/agent_logs.py",
+    "/mika/audio.py",
+    "/mika/cli.py",
+    "/mika/config.py",
+    "/mika/db.py",
+    "/mika/embeddings.py",
+    "/mika/ingest.py",
+    "/mika/mcp_server.py",
+    "/mika/onnx_backend.py",
+    "/mika/retention.py",
+    "/mika/search.py",
+    "/mika/storage.py",
+    "/mika/transcription.py",
+    "/mika/vector_snapshot.py",
+    "/pyproject.toml",
+    "/tests/conftest.py",
+    "/tests/fixtures/agent_logs/claude_code.jsonl",
+    "/tests/fixtures/agent_logs/codex.jsonl",
+    "/tests/legacy_db.py",
+    "/tests/test_agent_logs.py",
+    "/tests/test_cli.py",
+    "/tests/test_config.py",
+    "/tests/test_db.py",
+    "/tests/test_ingest.py",
+    "/tests/test_mcp.py",
+    "/tests/test_onnx_backend.py",
+    "/tests/test_packaging.py",
+    "/tests/test_retention.py",
+    "/tests/test_search.py",
+    "/tests/test_search_stage2.py",
+    "/tests/test_transcription.py",
+    "/tests/test_vector_snapshot.py",
+    "/uv.lock",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-config --strict-markers"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]

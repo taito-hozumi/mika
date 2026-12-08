@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"claude-session","uuid":"claude-user","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"shared phrase from Claude"}}
+{"type":"assistant","sessionId":"claude-session","uuid":"claude-reply","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"Claude reply"}]}}
