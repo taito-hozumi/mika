@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>mika-recorder</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.mika.recorder</string>
+    <key>CFBundleName</key>
+    <string>Mika Recorder</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Mika records system audio to WAV files stored on this Mac.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Mika records microphone audio to WAV files stored on this Mac.</string>
+</dict>
+</plist>

@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mika"
-version = "0.0.1"
+version = "0.1.0"
 description = "Local voice memory for Apple Silicon Macs"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 keywords = ["voice", "transcription", "search", "mcp", "local-first"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 3 - Alpha",
     "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
 ]
@@ -28,6 +28,13 @@ mika = "mika.cli:main"
 [project.optional-dependencies]
 mcp = [
     "mcp>=2.3,<3",
+]
+# Local speech recognition (Qwen3-ASR on MLX) and voice activity detection (Silero VAD as ONNX).
+# Never add torch, transformers or sentence-transformers.
+asr = [
+    "mlx-qwen3-asr==0.4.4",
+    "numpy>=1.26",
+    "onnxruntime>=1.20",
 ]
 # Local ONNX embeddings and reranking. Never add torch, transformers or sentence-transformers.
 search = [
@@ -48,6 +55,7 @@ include = [
     "/mika/__init__.py",
     "/mika/__main__.py",
     "/mika/agent_logs.py",
+    "/mika/asr_backend.py",
     "/mika/audio.py",
     "/mika/cli.py",
     "/mika/config.py",
@@ -56,11 +64,13 @@ include = [
     "/mika/ingest.py",
     "/mika/mcp_server.py",
     "/mika/onnx_backend.py",
+    "/mika/recorder.py",
     "/mika/retention.py",
     "/mika/search.py",
     "/mika/storage.py",
     "/mika/transcription.py",
     "/mika/vector_snapshot.py",
+    "/mika/worker.py",
 ]
 
 [tool.hatch.build.targets.sdist]
@@ -77,6 +87,7 @@ include = [
     "/mika/__init__.py",
     "/mika/__main__.py",
     "/mika/agent_logs.py",
+    "/mika/asr_backend.py",
     "/mika/audio.py",
     "/mika/cli.py",
     "/mika/config.py",
@@ -85,17 +96,35 @@ include = [
     "/mika/ingest.py",
     "/mika/mcp_server.py",
     "/mika/onnx_backend.py",
+    "/mika/recorder.py",
     "/mika/retention.py",
     "/mika/search.py",
     "/mika/storage.py",
     "/mika/transcription.py",
     "/mika/vector_snapshot.py",
+    "/mika/worker.py",
     "/pyproject.toml",
+    "/recorder/Info.plist",
+    "/recorder/PROTOCOL.md",
+    "/recorder/Package.swift",
+    "/recorder/README.md",
+    "/recorder/Sources/MikaRecorder/Capture.swift",
+    "/recorder/Sources/MikaRecorder/Protocol.swift",
+    "/recorder/Sources/MikaRecorder/Recorder.swift",
+    "/recorder/Sources/MikaRecorder/WAV.swift",
+    "/recorder/Sources/MikaRecorder/main.swift",
+    "/recorder/Sources/RecorderSupport/AudioDevices.m",
+    "/recorder/Sources/RecorderSupport/RecorderSupport.c",
+    "/recorder/Sources/RecorderSupport/include/RecorderSupport.h",
+    "/recorder/Tests/MikaRecorderTests/RecorderTests.swift",
+    "/recorder/scripts/smoke.py",
     "/tests/conftest.py",
+    "/tests/fake_recorder.py",
     "/tests/fixtures/agent_logs/claude_code.jsonl",
     "/tests/fixtures/agent_logs/codex.jsonl",
     "/tests/legacy_db.py",
     "/tests/test_agent_logs.py",
+    "/tests/test_asr_backend.py",
     "/tests/test_cli.py",
     "/tests/test_config.py",
     "/tests/test_db.py",
@@ -103,11 +132,13 @@ include = [
     "/tests/test_mcp.py",
     "/tests/test_onnx_backend.py",
     "/tests/test_packaging.py",
+    "/tests/test_recorder.py",
     "/tests/test_retention.py",
     "/tests/test_search.py",
     "/tests/test_search_stage2.py",
     "/tests/test_transcription.py",
     "/tests/test_vector_snapshot.py",
+    "/tests/test_worker.py",
     "/uv.lock",
 ]
 

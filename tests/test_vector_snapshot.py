@@ -393,7 +393,7 @@ def worker_store(tmp_path):
     model_path.mkdir()
     config = replace(
         load_config(),
-        asr=Asr(model=str(model_path)),
+        asr=Asr(model_path=str(model_path)),
         vad=Vad(enabled=False),
         search=Search(embedding_model=MODEL),
     )

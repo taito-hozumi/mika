@@ -589,7 +589,9 @@ def test_missing_dependency_gives_install_hint(model_dir, block_extras, monkeypa
     }
     del factories["tokenizer_factory" if dependency == "tokenizers" else "session_factory"]
     block_extras({dependency})
-    with pytest.raises(backend.OnnxUnavailableError, match="uv sync --extra search") as error:
+    with pytest.raises(
+        backend.OnnxUnavailableError, match="uv sync --locked --extra mcp --extra search"
+    ) as error:
         backend.OnnxEmbedder(model_dir, **factories).embed("a")
     assert is_load_error(error.value)
 

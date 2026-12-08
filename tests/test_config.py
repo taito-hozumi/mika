@@ -186,3 +186,127 @@ def test_broken_config_symlink_is_an_error(monkeypatch, tmp_path, parent):
     with pytest.raises(ConfigError, match="broken symbolic link"):
         load_config()
     assert not (tmp_path / "unmounted").exists()
+
+
+def test_transcription_and_recording_defaults():
+    cfg = load_config()
+    assert (cfg.asr.model_path, cfg.asr.language, cfg.vad.model_path) == ("", "", "")
+    assert cfg.record.source == "mic" and cfg.record.rotate_seconds == 60
+    assert cfg.record.helper_path == "" and cfg.record.transcribe
+
+
+def test_transcription_and_recording_paths_resolve_like_search_paths(monkeypatch, tmp_path):
+    path = load_config().config_path
+    path.parent.mkdir()
+    path.write_text(
+        '[asr]\nmodel_path = "models/qwen"\nlanguage = "Japanese"\n'
+        '[vad]\nmodel_path = "~/models/silero.onnx"\n'
+        '[record]\nsource = "both"\nrotate_seconds = 30\nhelper_path = "bin/mika-recorder"\n'
+        "transcribe = false\n"
+    )
+    cfg = load_config()
+    assert cfg.asr.model == "Qwen3-ASR-1.7B-8bit"
+    assert cfg.asr.model_path == str(path.parent / "models/qwen")
+    assert cfg.asr.language == "Japanese"
+    assert cfg.vad.model_path == str(tmp_path / "home/models/silero.onnx")
+    assert cfg.record.helper_path == str(path.parent / "bin/mika-recorder")
+    assert (cfg.record.source, cfg.record.rotate_seconds, cfg.record.transcribe) == (
+        "both",
+        30,
+        False,
+    )
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("MIKA_ASR_MODEL_PATH", "qwen")
+    monkeypatch.setenv("MIKA_VAD_MODEL_PATH", "silero.onnx")
+    monkeypatch.setenv("MIKA_RECORDER", "recorder")
+    monkeypatch.setenv("MIKA_ASR_LANGUAGE", "")
+    cfg = load_config()
+    assert cfg.asr.model_path == str(cwd / "qwen")
+    assert cfg.vad.model_path == str(cwd / "silero.onnx")
+    assert cfg.record.helper_path == str(cwd / "recorder")
+    assert cfg.asr.language == ""
+
+
+@pytest.mark.parametrize("value", ["/models/Qwen3-ASR-1.7B-8bit", "~/models/Qwen3-ASR-1.7B-8bit/"])
+def test_legacy_asr_model_path_moves_to_model_path(tmp_path, value):
+    path = load_config().config_path
+    path.parent.mkdir()
+    path.write_text(f'[asr]\nmodel = "{value}"\n')
+    asr = load_config().asr
+    assert asr.model == "Qwen3-ASR-1.7B-8bit"
+    expected = value.replace("~", str(tmp_path / "home"), 1).rstrip("/")
+    assert asr.model_path.rstrip("/") == expected
+
+
+def test_asr_model_name_alone_is_not_a_path():
+    path = load_config().config_path
+    path.parent.mkdir()
+    path.write_text('[asr]\nmodel = "mlx-community/Qwen3-ASR-1.7B-8bit"\n')
+    asr = load_config().asr
+    assert (asr.model, asr.model_path) == ("mlx-community/Qwen3-ASR-1.7B-8bit", "")
+
+
+@pytest.mark.parametrize(
+    ("toml", "error"),
+    [
+        ('[record]\nsource = "speaker"', "mic, system or both"),
+        ("[record]\nrotate_seconds = 0", "from 1 to 86400"),
+        ("[record]\ntranscribe = 1", "expected bool"),
+        ('[asr]\nlanguage = " Japanese"', "language name"),
+        ('[vad]\nmodel_path = " "', "local file path"),
+        ('[record]\nhelper_path = "\\u0000"', "local file path"),
+    ],
+)
+def test_bad_transcription_and_recording_settings(toml, error):
+    path = load_config().config_path
+    path.parent.mkdir()
+    path.write_text(toml)
+    with pytest.raises(ConfigError, match=error):
+        load_config()
+
+
+def test_legacy_relative_model_path_resolves_against_the_config_and_env_can_clear_it(
+    tmp_path, monkeypatch
+):
+    path = load_config().config_path
+    path.parent.mkdir()
+    path.write_text('[asr]\nmodel = "./models/Qwen3-ASR-1.7B-8bit"\n')
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    asr = load_config().asr
+    assert asr.model == "Qwen3-ASR-1.7B-8bit"
+    assert asr.model_path == str(path.parent / "models/Qwen3-ASR-1.7B-8bit")
+    monkeypatch.setenv("MIKA_ASR_MODEL_PATH", "")
+    assert load_config().asr.model_path == ""
+    monkeypatch.setenv("MIKA_ASR_MODEL_PATH", "other")
+    assert load_config().asr.model_path == str(cwd / "other")
+
+
+def test_legacy_model_path_from_the_environment(tmp_path, monkeypatch):
+    path = load_config().config_path
+    path.parent.mkdir()
+    path.write_text('[asr]\nmodel_path = "from-file"\n')
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("MIKA_ASR_MODEL", "./from-env")
+    asr = load_config().asr
+    assert (asr.model, asr.model_path) == ("from-env", str(cwd / "from-env"))
+    monkeypatch.setenv("MIKA_ASR_MODEL", "label")
+    asr = load_config().asr
+    assert (asr.model, asr.model_path) == ("label", str(path.parent / "from-file"))
+
+
+def test_default_config_explains_that_asr_model_is_a_label(tmp_path):
+    from mika.config import create_default_config
+
+    path = tmp_path / "config.toml"
+    create_default_config(path)
+    text = path.read_text()
+    assert (
+        "# A label shown by 'mika doctor'. It does not choose the model; model_path does." in text
+    )
+    assert load_config({"HOME": str(tmp_path), "MIKA_CONFIG": str(path)}).asr.model_path == ""

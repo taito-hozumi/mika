@@ -34,3 +34,4 @@ vectors-*.bin
 # Local models
 *.onnx
 *.onnx_data
+/recorder/.build/

@@ -33,7 +33,7 @@ class FixedEmbedder:
 def indexed_store(tmp_path):
     model_path = tmp_path / "fake-asr"
     model_path.mkdir()
-    config = replace(load_config(), asr=Asr(model=str(model_path)), vad=Vad(enabled=False))
+    config = replace(load_config(), asr=Asr(model_path=str(model_path)), vad=Vad(enabled=False))
     with db.open_db(config.db_path) as conn, conn:
         session = db.create_session(conn, 100)
         late = db.add_recording(conn, session, "mic.wav", 102, 30, "mic")
@@ -252,7 +252,7 @@ def test_worker_indexes_new_transcript_and_keeps_fts_on_embedding_failure(
     model_path.mkdir()
     config = replace(
         load_config(),
-        asr=Asr(model=str(model_path)),
+        asr=Asr(model_path=str(model_path)),
         vad=Vad(enabled=False),
         search=Search(embedding_model="v1"),
     )

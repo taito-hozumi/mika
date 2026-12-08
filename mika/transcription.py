@@ -23,11 +23,14 @@ from mika.embeddings import (
     refresh_index,
     stored_model_key,
 )
-from mika.retention import expire_audio
+from mika.retention import expire_audio, sweep_session_dirs
 
 logger = logging.getLogger(__name__)
 # Rebuild the read-only vector snapshot at most this often, so it is not rewritten per chunk.
 SNAPSHOT_MIN_INTERVAL_SECONDS = 30.0
+# Look for leftover session directories past retention at most this often (and right after
+# audio expires), so idle polls do not scan the audio directory.
+SWEEP_INTERVAL_SECONDS = 3600.0
 
 
 @dataclass(frozen=True)
@@ -91,12 +94,7 @@ def _load_model(loader: Callable[[Path], _Model], path: Path) -> _Model:
 
 def _claim_chunk(conn: sqlite3.Connection) -> sqlite3.Row | None:
     # Avoid acquiring a SQLite write lock during empty idle polls.
-    has_work = conn.execute(
-        """SELECT 1 FROM chunks c JOIN recordings r ON r.id = c.recording_id
-        WHERE c.state = 'processing' OR (c.state = 'pending' AND r.deleted_at IS NULL)
-        LIMIT 1"""
-    ).fetchone()
-    if has_work is None:
+    if not db.has_queued_chunks(conn):
         return None
     with conn:
         # The caller holds the worker lock. Processing rows can only be leftovers.
@@ -172,24 +170,60 @@ class TranscriptionWorker:
         self._asr: Recognizer | None = None
         self._vad: VoiceActivityDetector | None = None
         self._last_activity: float | None = None
+        # The ASR model is by far the largest (about 3.4 GB), so it has its own idle clock:
+        # chunks that VAD finds silent keep VAD busy but never touch the ASR model.
+        self._asr_used_at: float | None = None
         self._snapshot_built_at: float | None = None
         self._snapshot_key: tuple | None = None
         self._embedding_error: str | None = None
+        self._swept_at: float | None = None
 
     def release_if_idle(self) -> None:
-        if (
-            self.config.asr.residency == "release_when_idle"
-            and self._last_activity is not None
-            and self._clock() - self._last_activity >= self.config.asr.idle_release_seconds
-        ):
-            adapters = (self._asr, self._vad, self._embedder)
+        """With release_when_idle, release loaded models once they sat unused long enough.
+
+        The ASR model is released on its own idle time; VAD and the embedder when nothing
+        has been used for that long.
+        """
+        if self.config.asr.residency != "release_when_idle":
+            return
+        now, idle = self._clock(), self.config.asr.idle_release_seconds
+        released: list[object] = []
+        if self._asr is not None and (self._asr_used_at is None or now - self._asr_used_at >= idle):
+            released.append(self._asr)
+            self._asr = None
+            self._asr_used_at = None
+        if self._last_activity is not None and now - self._last_activity >= idle:
+            released.extend((self._asr, self._vad, self._embedder))
             self._asr = None
             self._vad = None
             self._embedder = None
             self._last_activity = None
-            for adapter in adapters:
-                _close_adapter(adapter)
-            gc.collect()
+            self._asr_used_at = None
+        if not released:
+            return
+        for adapter in released:
+            _close_adapter(adapter)
+        # Drop the closed adapters before collecting, so their memory can actually go.
+        del released
+        gc.collect()
+
+    def publish_snapshot(self) -> bool:
+        """Bring the vector snapshot up to date now, ignoring the rebuild interval.
+
+        Finite runs (mika worker --once, the end of mika record) call this when the queue
+        is empty, so the snapshot they leave behind matches the database. Returns False when
+        another process held the worker lock, so nothing was done (the caller may retry).
+        """
+        if self._load_embedder is None:
+            return True
+        path = self.config.db_path.resolve()
+        with db.worker_lock(path) as acquired:
+            if not acquired:
+                return False
+            with db.open_db(path, create=False) as conn:
+                self._snapshot_built_at = None
+                self._refresh_index(conn)
+        return True
 
     def retry(self, chunk_id: int) -> bool:
         """Requeue one failed chunk for the next worker run."""
@@ -204,13 +238,14 @@ class TranscriptionWorker:
             if not acquired:
                 return None
             with db.open_db(path, create=False) as conn:
-                expire_audio(
-                    conn,
-                    self.config.audio_dir,
-                    self.config.audio_retention_days,
-                    self._wall_clock(),
+                now = self._wall_clock()
+                expired = expire_audio(
+                    conn, self.config.audio_dir, self.config.audio_retention_days, now
                 )
-                asr_path = _local_model(self.config.asr.model)
+                self._sweep_if_due(conn, now, force=expired > 0)
+                if not self.config.asr.model_path:
+                    raise ValueError("set asr.model_path to a local speech recognition model")
+                asr_path = _local_model(self.config.asr.model_path)
                 vad_path = None
                 if self.config.vad.enabled:
                     if self._load_vad is None:
@@ -254,6 +289,17 @@ class TranscriptionWorker:
                     if self._asr is not None or self._vad is not None or self._embedder is not None:
                         self._last_activity = self._clock()
                 raise load_error
+
+    def _sweep_if_due(self, conn: sqlite3.Connection, now: float, *, force: bool) -> None:
+        clock = self._clock()
+        if (
+            not force
+            and self._swept_at is not None
+            and clock - self._swept_at < SWEEP_INTERVAL_SECONDS
+        ):
+            return
+        self._swept_at = clock
+        sweep_session_dirs(conn, self.config.audio_dir, self.config.audio_retention_days, now)
 
     def _sync_bm25_if_needed(self, conn: sqlite3.Connection) -> None:
         missing = conn.execute(
@@ -399,6 +445,10 @@ class TranscriptionWorker:
                 return []
         if self._asr is None:
             self._asr = _load_model(self._load_asr, asr_path)
-        duration = (end_frame - start_frame) / SAMPLE_RATE
-        relative_segments = self._asr.transcribe(pcm, SAMPLE_RATE)
-        return list(_recording_segments(relative_segments, offset, end, duration))
+        self._asr_used_at = self._clock()
+        try:
+            duration = (end_frame - start_frame) / SAMPLE_RATE
+            relative_segments = self._asr.transcribe(pcm, SAMPLE_RATE)
+            return list(_recording_segments(relative_segments, offset, end, duration))
+        finally:
+            self._asr_used_at = self._clock()

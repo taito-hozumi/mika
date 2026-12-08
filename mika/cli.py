@@ -1,9 +1,12 @@
 """Command-line entry points."""
 
 import argparse
+import json
+import math
 import os
 import platform
 import sqlite3
+import subprocess
 import sys
 from contextlib import closing
 from datetime import datetime
@@ -95,12 +98,110 @@ def _mcp_search_loaders(
     return load_embedder, load_reranker, model
 
 
+def _build_worker(config: Config):
+    """A transcription worker for the configured local models, embedding new segments too."""
+    from mika import worker
+
+    try:
+        load_embedder, model = _embedding_loader(config.search)
+    except ConfigError as exc:
+        reason = " ".join(str(exc).splitlines())
+        print(f"mika: warning: embedding disabled ({reason})", file=sys.stderr)
+        load_embedder, model = None, None
+    return worker.build_worker(config, load_embedder=load_embedder, embedding_model=model)
+
+
+def _recover_interrupted_sessions(config: Config) -> None:
+    """Close sessions an interrupted mika record left open (see recorder.recover_sessions)."""
+    from mika import recorder
+
+    if recorder.audio_dir_problem(config) is not None:
+        return
+    try:
+        recorder.recover_sessions(config)
+    except (OSError, sqlite3.Error) as exc:
+        print(f"mika: could not check for interrupted sessions: {exc}", file=sys.stderr)
+
+
+def run_worker(once: bool, retry_failed: bool = False) -> int:
+    from mika import worker
+
+    config = load_config()
+    if not config.db_path.exists():
+        print(_NOT_SET_UP, file=sys.stderr)
+        return 1
+    _recover_interrupted_sessions(config)
+    try:
+        transcription = _build_worker(config)
+    except worker.AsrSetupError as exc:
+        print(f"mika: {exc}", file=sys.stderr)
+        return 1
+    return worker.run(config, transcription, once=once, retry_failed=retry_failed)
+
+
+def _positive_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a number of seconds") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("expected a positive number of seconds")
+    return value
+
+
+def _duration(raw: str) -> float:
+    """--duration of mika record: what the helper accepts (recorder/PROTOCOL.md)."""
+    from mika.recorder import MAX_DURATION_SECONDS
+
+    value = _positive_float(raw)
+    if value >= MAX_DURATION_SECONDS:
+        raise argparse.ArgumentTypeError(f"expected fewer than {MAX_DURATION_SECONDS:.0f} seconds")
+    return value
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a whole number of seconds") from None
+    if not 1 <= value <= 86_400:
+        raise argparse.ArgumentTypeError("expected an integer from 1 to 86400")
+    return value
+
+
+def record(args: argparse.Namespace) -> int:
+    from mika import recorder
+
+    config = load_config()
+    if problem := recorder.platform_problem():
+        print(f"mika: {problem}.", file=sys.stderr)
+        return 1
+    try:
+        helper = recorder.find_helper(config, args.helper)
+    except recorder.RecorderError as exc:
+        print(f"mika: {exc}", file=sys.stderr)
+        return 1
+    if helper is None:
+        print(f"mika: {recorder.helper_missing_message()}", file=sys.stderr)
+        return 1
+    source = args.source or ("both" if args.system else config.record.source)
+    options = recorder.RecordOptions(
+        source=source,
+        rotate_seconds=args.rotate_seconds or config.record.rotate_seconds,
+        transcribe=config.record.transcribe if args.transcribe is None else args.transcribe,
+        duration=args.duration,
+        synthetic=args.synthetic,
+    )
+    return recorder.record(config, helper, options, build_worker=_build_worker)
+
+
 def setup() -> int:
     config = load_config()
     create_default_config(config.config_path)
     mkdir_private(config.audio_dir)
     with db.open_db(config.db_path):
         pass
+    _recover_interrupted_sessions(config)
     print(f"Config: {config.config_path}")
     print(f"DB:     {config.db_path}")
     print(f"Audio:  {config.audio_dir}")
@@ -302,12 +403,30 @@ def doctor() -> int:
             report("OK", f"{label} files present: {path} ({note}).")
     if (search.embedding_model_path or search.reranker_model_path) and missing:
         report("NG", f"search extra missing ({', '.join(missing)})")
+    _doctor_transcription(config, report)
+    if system == "Darwin":
+        _doctor_recording(config, report)
     if config.data_dir.is_dir():
         writable = os.access(config.data_dir, os.W_OK | os.X_OK)
         report(
             "OK" if writable else "NG",
             f"Data directory {'writable' if writable else 'not writable'}: {config.data_dir}",
         )
+        from mika.recorder import audio_dir_problem
+        from mika.retention import unknown_session_dirs
+
+        if problem := audio_dir_problem(config):
+            report("NG", f"Audio directory: {problem}")
+        elif unknown := unknown_session_dirs(config.audio_dir):
+            count = len(unknown)
+            report(
+                "WARN",
+                f"{count} audio {'directory has' if count == 1 else 'directories have'} a lock "
+                "file Mika cannot read as its own (empty, damaged or not a regular file), so "
+                "the audio there is kept past the retention period; check it and remove it "
+                "yourself "
+                f"(for example {unknown[0]})",
+            )
     elif (link := broken_link(config.data_dir)) is not None:
         report("NG", f"Data directory has a broken symbolic link ({link}): {config.data_dir}")
     elif config.data_dir.exists():
@@ -321,6 +440,142 @@ def doctor() -> int:
             f"{config.data_dir}",
         )
     return int(failed)
+
+
+def _doctor_transcription(config: Config, report) -> None:
+    from mika.asr_backend import (
+        ASR_MODULES,
+        ASR_SYNC_COMMAND,
+        VAD_MODULES,
+        check_asr_model_dir,
+        check_vad_model,
+        missing_modules,
+    )
+
+    # uv sync removes the extras it is not given, so the hint names every extra Mika uses.
+    install = f"{ASR_SYNC_COMMAND} (add --extra search if you use it)"
+    asr, vad = config.asr, config.vad
+    asr_missing = missing_modules(ASR_MODULES)
+    if not asr.model_path:
+        report(
+            "WARN",
+            "ASR model: not configured; set asr.model_path to a local Qwen3-ASR MLX "
+            "directory to transcribe recordings",
+        )
+    else:
+        try:
+            check_asr_model_dir(asr.model_path)
+        except ValueError as exc:
+            report("NG", f"ASR model: {exc}: {asr.model_path}")
+        else:
+            language = asr.language or "automatic detection"
+            report(
+                "OK",
+                f"ASR model files present: {asr.model} at {asr.model_path} (language: "
+                f"{language}; doctor only checks that the files exist).",
+            )
+    if asr_missing and asr.model_path:
+        report("NG", f"asr extra missing ({', '.join(asr_missing)}); {install}")
+    if not vad.enabled:
+        report("OK", "VAD: off")
+        return
+    if not vad.model_path:
+        report(
+            "WARN",
+            "VAD model: not configured; set vad.model_path to a Silero VAD ONNX file "
+            "(or vad.enabled = false) before running 'mika worker'",
+        )
+        return
+    try:
+        check_vad_model(vad.model_path)
+    except ValueError as exc:
+        report("NG", f"VAD model: {exc}: {vad.model_path}")
+    else:
+        report("OK", f"VAD model file present: {vad.model_path}")
+    vad_missing = [name for name in missing_modules(VAD_MODULES) if name not in asr_missing]
+    if vad_missing:
+        report("NG", f"onnxruntime for VAD missing ({', '.join(vad_missing)}); {install}")
+
+
+def _run_helper_probe(helper: Path, *args: str) -> str:
+    result = subprocess.run(
+        [str(helper), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip().splitlines()[-1:] or [f"exit status {result.returncode}"]
+        raise RuntimeError(detail[0])
+    return result.stdout
+
+
+def _doctor_recording(config: Config, report) -> None:
+    from mika import recorder
+
+    version = platform.mac_ver()[0] or "unknown"
+    supported = (recorder.macos_version() or ()) >= recorder.MIN_MACOS
+    report("OK" if supported else "NG", f"macOS 14.2 or later for recording ({version})")
+    try:
+        helper = recorder.find_helper(config)
+    except recorder.RecorderError as exc:
+        report("NG", f"Recording helper: {exc}")
+        return
+    if helper is None:
+        report(
+            "WARN",
+            f"Recording helper not found; build it with: {recorder.BUILD_HINT} "
+            "(or set record.helper_path)",
+        )
+        return
+    try:
+        helper_version = _run_helper_probe(helper, "--version").strip()
+        check_output = _run_helper_probe(helper, "check", "--source", "both")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        report("NG", f"Recording helper {helper} failed: {exc}")
+        return
+    check = None
+    for line in reversed(check_output.splitlines()):
+        try:
+            candidate = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(candidate, dict) and candidate.get("event") == "check":
+            check = candidate
+            break
+    if check is None:
+        report("NG", f"Recording helper {helper} returned no check result")
+        return
+    expected = f"{recorder.HELPER_NAME} {recorder.HELPER_VERSION}"
+    if helper_version == expected:
+        report("OK", f"Recording helper: {helper} ({helper_version})")
+    else:
+        report(
+            "WARN",
+            f"Recording helper {helper} reports {helper_version!r}, but this Mika expects "
+            f"{expected!r}; rebuild it with: {recorder.BUILD_HINT}",
+        )
+    if not check.get("supported"):
+        report("NG", f"Recording unsupported: {check.get('reason') or 'unknown reason'}")
+        return
+    used = {"mic": ("mic",), "system": ("system",), "both": ("mic", "system")}[config.record.source]
+    labels = {"mic": "Microphone", "system": "System audio"}
+    for track in ("mic", "system"):
+        state = check.get(track)
+        label = labels[track]
+        if state == "authorized":
+            report("OK", f"{label} permission: authorized")
+        elif state == "unknown":
+            report("OK", f"{label} permission: checked when recording starts")
+        elif state == "not_determined":
+            report("WARN", f"{label} permission: not asked yet; macOS asks on the first recording")
+        else:
+            report(
+                "NG" if track in used else "WARN",
+                f"{label} permission: {state}; allow it in System Settings > Privacy & Security",
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -337,6 +592,8 @@ def main(argv: list[str] | None = None) -> int:
         "import-agent-logs": "import configured local AI conversation logs",
         "index": "embed transcripts with the local model and write the vector snapshot",
         "mcp": "serve local search over stdio MCP",
+        "worker": "transcribe queued audio with the local speech recognition model",
+        "record": "record audio with mika-recorder and transcribe it locally",
     }
     subparsers = {
         name: commands.add_parser(name, help=description, description=description)
@@ -346,13 +603,61 @@ def main(argv: list[str] | None = None) -> int:
     subparsers["mcp"].add_argument(
         "--db", type=Path, help="transcript database (defaults to the configured database)"
     )
+    subparsers["worker"].add_argument(
+        "--once", action="store_true", help="process the queued chunks, then exit"
+    )
+    subparsers["worker"].add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="put failed chunks back into the queue first, so they are transcribed again",
+    )
+    rec = subparsers["record"]
+    rec.add_argument(
+        "--source",
+        choices=("mic", "system", "both"),
+        help="audio to record (default: record.source, initially mic)",
+    )
+    rec.add_argument("--system", action="store_true", help="record the microphone and system audio")
+    rec.add_argument(
+        "--rotate-seconds",
+        type=_positive_int,
+        help="finish a WAV file every N seconds (default: record.rotate_seconds, initially 60)",
+    )
+    rec.add_argument("--duration", type=_duration, help="stop after this many seconds")
+    rec.add_argument("--helper", help="path to the mika-recorder executable")
+    transcribe = rec.add_mutually_exclusive_group()
+    transcribe.add_argument(
+        "--transcribe",
+        dest="transcribe",
+        action="store_true",
+        default=None,
+        help="transcribe while recording (default: record.transcribe, initially on)",
+    )
+    transcribe.add_argument(
+        "--no-transcribe",
+        dest="transcribe",
+        action="store_false",
+        default=None,
+        help="only record; transcribe later with 'mika worker'",
+    )
+    rec.add_argument(
+        "--synthetic",
+        choices=("sine", "silence"),
+        help="test mode: generate a synthetic signal instead of opening audio devices",
+    )
     args = parser.parse_args(argv)
+    if args.command == "record" and args.system and args.source not in (None, "both"):
+        subparsers["record"].error("--system records both sources; drop --source or use both")
     if args.command is None:
         parser.print_help()
         return 0
     try:
         if args.command == "show":
             return show(args.recording_id)
+        if args.command == "worker":
+            return run_worker(args.once, args.retry_failed)
+        if args.command == "record":
+            return record(args)
         if args.command == "mcp":
             from mika.mcp_server import run_stdio
 
@@ -396,3 +701,9 @@ def main(argv: list[str] | None = None) -> int:
     ) as exc:
         print(f"mika: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        try:
+            print("mika: interrupted", file=sys.stderr)
+        except (OSError, ValueError):
+            pass  # the terminal is gone
+        return 130

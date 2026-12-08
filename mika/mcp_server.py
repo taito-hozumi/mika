@@ -45,7 +45,8 @@ def run_stdio(
             raise
         print(
             "mika: install the mcp extra to use the stdio server "
-            "(for example: uv sync --extra mcp)",
+            "(for example: uv sync --locked --extra mcp; add --extra asr and --extra search "
+            "if you use them)",
             file=sys.stderr,
         )
         return 1

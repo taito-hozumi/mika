@@ -1,10 +1,12 @@
 """Register finalized recordings with the local transcription queue."""
 
 import argparse
+import errno
 import json
 import math
 import sqlite3
 import sys
+from collections.abc import Collection
 from typing import Literal
 
 from mika import db
@@ -12,6 +14,56 @@ from mika.audio import SAMPLE_RATE, inspect_wave, open_recording, recording_path
 from mika.config import Config, load_config
 
 _CHUNK_FRAMES = 30 * SAMPLE_RATE
+# Opening failures that say the path itself is not acceptable (a symbolic link, a missing
+# file, a directory component that is not a directory). Any other OSError (permissions,
+# too many open files, an I/O error) may pass, so the file is retried later.
+_PATH_ERRORS = frozenset(
+    code
+    for code in (
+        errno.ELOOP,
+        errno.ENOTDIR,
+        errno.ENOENT,
+        errno.EISDIR,
+        getattr(errno, "EFTYPE", None),
+    )
+    if code is not None
+)
+
+
+class RecordingReadError(OSError):
+    """A WAV file could not be read right now (permissions, file limits, I/O); retry later."""
+
+
+class SessionMismatchError(ValueError):
+    """The database no longer holds the session the caller started (say, it was replaced)."""
+
+
+class UnregisteredRecordingsError(ValueError):
+    """Files the caller registered are not in the database (say, an older copy was restored)."""
+
+
+# What a caller knows about the session it started: the store ID and the session's start
+# time. Checked inside each write transaction, so a database replaced meanwhile (a restore,
+# another store at the same path) never receives that session's files or end.
+Expected = tuple[str | None, float]
+
+
+def _check_expected(conn: sqlite3.Connection, session_id: int, expect: Expected | None) -> None:
+    if expect is None:
+        return
+    store, started_at = expect
+    found = db.store_id(conn)
+    if found != store:
+        raise SessionMismatchError(
+            f"the database is not the one session {session_id} was started in "
+            f"(store {found!r}, expected {store!r}); it was replaced or restored"
+        )
+    row = conn.execute("SELECT started_at FROM sessions WHERE id=?", (session_id,)).fetchone()
+    if row is None or row["started_at"] != started_at:
+        raise SessionMismatchError(
+            f"session {session_id} in the database is not the session that was started "
+            "(it is missing or has another start time); the database was replaced or restored"
+        )
 
 
 def _timestamp(seconds: float) -> float:
@@ -37,7 +89,14 @@ def add(
     track: Literal["mic", "system"],
     started_at: float,
     raw_path: str,
+    *,
+    expect: Expected | None = None,
+    busy_timeout: float | None = None,
 ) -> int:
+    """Register a finalized WAV file; with expect, only into the session the caller started.
+
+    busy_timeout (seconds) overrides how long a locked database is awaited.
+    """
     _timestamp(started_at)
     _require_db(config, session_id)
     path = recording_path(session_id, raw_path)
@@ -45,11 +104,16 @@ def add(
         with open_recording(config.audio_dir, path) as source:
             frames = inspect_wave(source).frames
     except OSError as exc:
-        raise ValueError(f"cannot open WAV as a regular file without symlinks: {exc}") from exc
+        if exc.errno in _PATH_ERRORS:
+            raise ValueError(f"cannot open WAV as a regular file without symlinks: {exc}") from exc
+        raise RecordingReadError(
+            exc.errno, f"cannot read the WAV file now ({exc.strerror or exc}); try again later"
+        ) from exc
     duration = frames / SAMPLE_RATE
 
-    with db.open_db(config.db_path) as conn, conn:
+    with db.open_db(config.db_path, busy_timeout=busy_timeout) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
+        _check_expected(conn, session_id, expect)
         existing = conn.execute(
             """SELECT id, session_id, started_at, duration_seconds, track
             FROM recordings WHERE path=?""",
@@ -74,16 +138,56 @@ def add(
         return recording_id
 
 
-def end(config: Config, session_id: int, ended_at: float) -> int:
+def end(
+    config: Config,
+    session_id: int,
+    ended_at: float,
+    *,
+    expect: Expected | None = None,
+    registered: Collection[str] = (),
+    busy_timeout: float | None = None,
+) -> int:
+    """Close a session; with registered, only if every one of those paths is a recording of it.
+
+    The paths are checked in the same transaction as the end, so a database restored from an
+    older copy just before (one that lacks some of the session's files) is not closed.
+    """
     _timestamp(ended_at)
     _require_db(config, session_id)
-    with db.open_db(config.db_path) as conn, conn:
+    with db.open_db(config.db_path, busy_timeout=busy_timeout) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _check_expected(conn, session_id, expect)
+        if registered:
+            found = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT path FROM recordings WHERE session_id=?", (session_id,)
+                )
+            }
+            if missing := sorted(set(registered) - found):
+                files = "1 file" if len(missing) == 1 else f"{len(missing)} files"
+                raise UnregisteredRecordingsError(
+                    f"the database does not list {files} of session {session_id} registered "
+                    f"before (first: {missing[0]}); was it restored from an older copy?"
+                )
         if not db.end_session(conn, session_id, ended_at):
             session = conn.execute("SELECT id FROM sessions WHERE id=?", (session_id,)).fetchone()
             if session is None:
                 raise ValueError(f"unknown session ID {session_id}")
             raise ValueError(f"session {session_id} already ended at a different time")
         return session_id
+
+
+def discard_empty(config: Config, session_id: int, *, expect: Expected | None = None) -> bool:
+    """Delete a closed session that never got a recording (say, the recorder never started).
+
+    Returns whether the session was deleted; a session with recordings is kept.
+    """
+    _require_db(config, session_id)
+    with db.open_db(config.db_path) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _check_expected(conn, session_id, expect)
+        return db.delete_empty_session(conn, session_id)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -99,17 +203,32 @@ def main(argv: list[str] | None = None) -> int:
     end_parser = commands.add_parser("end")
     end_parser.add_argument("--session-id", type=int, required=True)
     end_parser.add_argument("--ended-at", type=float, required=True)
+    for command in (add_parser, end_parser):
+        # Optional: refuse to write unless the database is still the one the session was
+        # started in (both are given together).
+        command.add_argument("--store-id", help="the store ID the session was started in")
+        command.add_argument(
+            "--session-started-at", type=float, help="the start time the session was given"
+        )
     args = parser.parse_args(argv)
+    expect: Expected | None = None
+    if args.command in ("add", "end"):
+        if (args.store_id is None) != (args.session_started_at is None):
+            parser.error("--store-id and --session-started-at go together")
+        if args.store_id is not None:
+            expect = (args.store_id, args.session_started_at)
 
     try:
         config = load_config()
         if args.command == "start":
             result = {"session_id": start(config, args.started_at)}
         elif args.command == "add":
-            recording_id = add(config, args.session_id, args.track, args.started_at, args.path)
+            recording_id = add(
+                config, args.session_id, args.track, args.started_at, args.path, expect=expect
+            )
             result = {"recording_id": recording_id}
         else:
-            result = {"session_id": end(config, args.session_id, args.ended_at)}
+            result = {"session_id": end(config, args.session_id, args.ended_at, expect=expect)}
     except (OSError, OverflowError, ValueError, sqlite3.Error) as exc:
         print(f"mika.ingest: {exc}", file=sys.stderr)
         return 1

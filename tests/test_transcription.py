@@ -60,7 +60,7 @@ def assert_worker_locked(config):
 def config(tmp_path):
     asr_path = tmp_path / "local-asr"
     asr_path.mkdir()
-    return replace(load_config(), asr=Asr(model=str(asr_path)), vad=Vad(enabled=False))
+    return replace(load_config(), asr=Asr(model_path=str(asr_path)), vad=Vad(enabled=False))
 
 
 @pytest.fixture
@@ -301,7 +301,7 @@ def test_missing_local_model_fails_without_calling_loader(config, enqueue, tmp_p
     enqueue(name="second.wav")
     model_path = tmp_path / "missing"
     if missing_model == "asr":
-        config = replace(config, asr=Asr(model=str(model_path)))
+        config = replace(config, asr=Asr(model_path=str(model_path)))
     else:
         config = replace(config, vad=Vad(enabled=True))
 
@@ -535,3 +535,50 @@ def test_release_if_idle_isolates_adapter_close_errors(config, enqueue):
     assert worker.run_once() is None
     assert embedder_released == [True]
     assert worker._asr is None and worker._embedder is None and worker._last_activity is None
+
+
+def test_silent_chunks_do_not_keep_the_asr_model_loaded(config, enqueue, tmp_path):
+    """VAD-only chunks keep VAD busy, but the large ASR model is released on its own clock."""
+    config = replace(
+        config,
+        asr=replace(config.asr, residency="release_when_idle", idle_release_seconds=10),
+        vad=Vad(enabled=True),
+    )
+    model_path = tmp_path / "local-vad"
+    model_path.touch()
+    vad = FakeVad(speech=True)
+    released = []
+
+    class ReleasableAsr(FakeAsr):
+        def close(self):
+            released.append(self)
+
+    loads = []
+
+    def load_asr(_):
+        loads.append(ReleasableAsr())
+        return loads[-1]
+
+    now = 0
+    worker = TranscriptionWorker(
+        config,
+        load_asr=load_asr,
+        load_vad=lambda _: vad,
+        vad_model_path=model_path,
+        clock=lambda: now,
+    )
+    enqueue()
+    assert worker.run_once() == ChunkResult(1)
+    assert len(loads) == 1
+    vad.speech = False
+    for step, name in enumerate(("a.wav", "b.wav", "c.wav"), start=1):
+        now = 6 * step
+        enqueue(name=name)
+        assert worker.run_once() is not None
+    # The ASR model went unused for 12 s and was released, while VAD stayed loaded.
+    assert released == loads
+    assert worker._asr is None and worker._vad is vad
+    vad.speech = True
+    enqueue(name="d.wav")
+    assert worker.run_once() is not None
+    assert len(loads) == 2

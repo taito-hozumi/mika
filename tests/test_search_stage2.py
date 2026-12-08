@@ -451,7 +451,7 @@ def test_japanese_ascii_mixed_identifiers_are_found_lexically(tmp_path, query, t
 def test_unindexed_rows_are_found_and_synced_while_chunks_keep_arriving(tmp_path, write_wav):
     model_path = tmp_path / "asr"
     model_path.mkdir()
-    config = replace(load_config(), asr=Asr(model=str(model_path)), vad=Vad(enabled=False))
+    config = replace(load_config(), asr=Asr(model_path=str(model_path)), vad=Vad(enabled=False))
     session = ingest.start(config, 100)
     for name in ("one.wav", "two.wav"):
         write_wav(config.audio_dir / f"{session}/{name}", 16_000)

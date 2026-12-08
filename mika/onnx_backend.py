@@ -16,7 +16,11 @@ ONNX_INTRA_OP_THREADS = 2
 ONNX_INTER_OP_THREADS = 1
 ONNX_BATCH_SIZE = 4
 
-SEARCH_INSTALL_HINT = "install the search extra (for example: uv sync --extra search)"
+# uv sync removes the extras it is not given, so the command lists every extra Mika uses.
+SEARCH_INSTALL_HINT = (
+    "install the search extra (for example: uv sync --locked --extra mcp --extra search; "
+    "add --extra asr if you also transcribe locally)"
+)
 _INPUT_NAMES = {"input_ids", "attention_mask", "token_type_ids"}
 
 _TextInput = str | tuple[str, str]

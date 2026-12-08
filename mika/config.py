@@ -19,7 +19,13 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class Asr:
+    # model is only a label (mika doctor shows it); model_path selects the pre-downloaded
+    # local MLX model directory. An empty path leaves transcription off. Mika never downloads
+    # models.
     model: str = "Qwen3-ASR-1.7B-8bit"
+    model_path: str = ""
+    # Empty means automatic language detection; otherwise a name such as "Japanese".
+    language: str = ""
     residency: Literal["resident", "release_when_idle"] = "resident"
     idle_release_seconds: int = 60
 
@@ -28,6 +34,18 @@ class Asr:
 class Vad:
     enabled: bool = True
     threshold: float = 0.5
+    # A local Silero VAD ONNX file. Required while VAD is enabled.
+    model_path: str = ""
+
+
+@dataclass(frozen=True)
+class Record:
+    source: Literal["mic", "system", "both"] = "mic"
+    rotate_seconds: int = 60
+    # Empty looks for the checkout's recorder build, then mika-recorder on PATH
+    # (MIKA_RECORDER, when set, overrides this value).
+    helper_path: str = ""
+    transcribe: bool = True
 
 
 @dataclass(frozen=True)
@@ -74,6 +92,7 @@ class Config:
     audio_retention_days: int = 7
     asr: Asr = field(default_factory=Asr)
     vad: Vad = field(default_factory=Vad)
+    record: Record = field(default_factory=Record)
     search: Search = field(default_factory=Search)
     agent_logs: AgentLogs = field(default_factory=AgentLogs)
     dual_mac: DualMac = field(default_factory=DualMac)
@@ -90,15 +109,20 @@ class Config:
 _SECTIONS = {
     "asr": Asr,
     "vad": Vad,
+    "record": Record,
     "search": Search,
     "agent_logs": AgentLogs,
     "dual_mac": DualMac,
 }
 _ENV_FIELDS = {
     "MIKA_ASR_MODEL": ("asr", "model"),
+    "MIKA_ASR_MODEL_PATH": ("asr", "model_path"),
+    "MIKA_ASR_LANGUAGE": ("asr", "language"),
     "MIKA_ASR_RESIDENCY": ("asr", "residency"),
     "MIKA_ASR_IDLE_RELEASE_SECONDS": ("asr", "idle_release_seconds"),
     "MIKA_VAD_ENABLED": ("vad", "enabled"),
+    "MIKA_VAD_MODEL_PATH": ("vad", "model_path"),
+    "MIKA_RECORDER": ("record", "helper_path"),
     "MIKA_AUDIO_RETENTION_DAYS": ("audio_retention_days",),
     "MIKA_EMBEDDING_MODEL": ("search", "embedding_model"),
     "MIKA_EMBEDDING_MODEL_PATH": ("search", "embedding_model_path"),
@@ -124,10 +148,15 @@ def _value(name, value, default):
         not value.strip()
     ):
         raise ConfigError(f"{name}: expected a non-empty model name")
-    if name in ("search.embedding_model_path", "search.reranker_model_path") and (
-        "\x00" in value or (value and not value.strip())
-    ):
-        raise ConfigError(f"{name}: expected a local directory path or an empty string")
+    if name in _PATH_SETTINGS and ("\x00" in value or (value and not value.strip())):
+        kind = "file" if name in ("vad.model_path", "record.helper_path") else "directory"
+        raise ConfigError(f"{name}: expected a local {kind} path or an empty string")
+    if name == "asr.language" and ("\x00" in value or value != value.strip()):
+        raise ConfigError(f"{name}: expected a language name such as Japanese, or empty for auto")
+    if name == "record.source" and value not in ("mic", "system", "both"):
+        raise ConfigError(f"{name}: expected mic, system or both")
+    if name == "record.rotate_seconds" and not 1 <= value <= 86_400:
+        raise ConfigError(f"{name}: expected an integer from 1 to 86400")
     if name == "search.rerank_candidates" and not 1 <= value <= 200:
         raise ConfigError(f"{name}: expected an integer from 1 to 200")
     if expected is int and value < 0:
@@ -137,6 +166,21 @@ def _value(name, value, default):
             raise ConfigError(f"{name}: expected a number between 0 and 1")
         return float(value)
     return value
+
+
+# Local file or directory settings, resolved against the config file's directory
+# (or the current directory when given through the environment).
+_PATH_SETTINGS = {
+    "asr.model_path": "MIKA_ASR_MODEL_PATH",
+    "vad.model_path": "MIKA_VAD_MODEL_PATH",
+    "record.helper_path": "MIKA_RECORDER",
+    "search.embedding_model_path": "MIKA_EMBEDDING_MODEL_PATH",
+    "search.reranker_model_path": "MIKA_RERANKER_MODEL_PATH",
+}
+
+
+def _looks_like_path(value: str) -> bool:
+    return value.startswith(("/", "~", "./", "../"))
 
 
 def _env_value(raw, default):
@@ -158,6 +202,15 @@ def _path(raw: str, home: Path) -> Path:
     if raw.startswith("~/"):
         return home / raw[2:]
     return Path(raw)
+
+
+def _convert_legacy_asr_model(asr: dict) -> bool:
+    """Move a path-like asr.model into an empty asr.model_path; return whether it moved."""
+    if asr["model_path"] or not _looks_like_path(asr["model"]):
+        return False
+    asr["model_path"] = asr["model"]
+    asr["model"] = Path(asr["model"].rstrip("/")).name or Asr.model
+    return True
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> Config:
@@ -198,7 +251,13 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
                 values[key][setting] = _value(name, value, values[key][setting])
         else:
             values[key] = _value(key, item, values[key])
+    # Before 0.1.0, asr.model held the local model path. Convert it while the value still
+    # comes from the file, so environment variables override the converted path as usual.
+    _convert_legacy_asr_model(values["asr"])
 
+    # Where each path setting came from: relative paths from the file resolve against the
+    # config file's directory, those from the environment against the current directory.
+    from_env: set[str] = set()
     for name, keys in _ENV_FIELDS.items():
         if name not in env:
             continue
@@ -209,19 +268,28 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
             target[key] = _value(".".join(keys), _env_value(env[name], default), default)
         except ConfigError as exc:
             raise ConfigError(f"{name}: {exc}") from exc
+        from_env.add(".".join(keys))
+    asr = values["asr"]
+    if "MIKA_ASR_MODEL" in env and "MIKA_ASR_MODEL_PATH" not in env:
+        if _looks_like_path(asr["model"]):
+            # A legacy MIKA_ASR_MODEL=/path/to/model selects the model directory and, being
+            # an environment variable, overrides a model_path from the file.
+            asr["model_path"] = ""
+            _convert_legacy_asr_model(asr)
+            from_env.add("asr.model_path")
 
     logs = values["agent_logs"]
     for key in ("claude_code_paths", "codex_paths"):
         logs[key] = tuple(str(config_path.parent / _path(item, home)) for item in logs[key])
-    search = values["search"]
-    for key in ("embedding_model_path", "reranker_model_path"):
-        if search[key]:
-            path = _path(search[key], home)
-            if f"MIKA_{key.upper()}" in env:
+    for name in _PATH_SETTINGS:
+        section, key = name.split(".")
+        if values[section][key]:
+            path = _path(values[section][key], home)
+            if name in from_env:
                 path = path.absolute()
             else:
                 path = config_path.parent / path
-            search[key] = str(path)
+            values[section][key] = str(path)
 
     return Config(
         config_path=config_path,
@@ -229,6 +297,13 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         audio_retention_days=values["audio_retention_days"],
         **{section: schema(**values[section]) for section, schema in _SECTIONS.items()},
     )
+
+
+_DEFAULT_COMMENTS = {
+    "asr.model": "A label shown by 'mika doctor'. It does not choose the model; model_path does.",
+    "asr.model_path": "A local Qwen3-ASR MLX directory. Empty leaves transcription off.",
+    "vad.model_path": "A local Silero VAD ONNX file, required while VAD is enabled.",
+}
 
 
 def create_default_config(path: Path) -> None:
@@ -240,6 +315,8 @@ def create_default_config(path: Path) -> None:
     for section in _SECTIONS:
         lines.extend(("", f"[{section}]"))
         for key, value in asdict(getattr(defaults, section)).items():
+            if comment := _DEFAULT_COMMENTS.get(f"{section}.{key}"):
+                lines.append(f"# {comment}")
             lines.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
     mkdir_private(path.parent)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as temp:

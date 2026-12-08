@@ -572,9 +572,80 @@ def worker_lock(path: Path):
 
     The DB path is resolved first, so a symlink to the DB and its target share one lock.
     """
-    _require_worker_db(path)
+    with _sidecar_lock(path, ".worker.lock") as (acquired, _fd):
+        yield acquired
+
+
+# What the holder of the service lock does next, written into the lock file (padded to one
+# size, so a reader never sees half of it). RUNNING: it looks at the queue again before it
+# releases the lock, so whatever is queued now is processed. CLOSING: it has taken its last
+# look and is about to release the lock, so a finite run should wait for it and take over.
+SERVICE_RUNNING = "running"
+SERVICE_CLOSING = "closing"
+_SERVICE_STATE_BYTES = 16
+
+
+@contextmanager
+def service_lock(path: Path, *, state: str = SERVICE_RUNNING):
+    """Hold a nonblocking lock marking a long-running transcription worker for this DB.
+
+    A worker loop (mika worker, or the transcription thread of mika record) holds it for its
+    whole run, while each chunk still takes worker_lock. Others use it to tell whether
+    someone is already draining the queue, and service_state() to tell whether that holder
+    still looks at the queue. Acquiring it writes state (SERVICE_RUNNING by default); a worker
+    acquires it as SERVICE_CLOSING and says it runs only once a stop request can reach it
+    (worker.ServiceHold).
+    """
+    with _sidecar_lock(path, ".service.lock") as (acquired, fd):
+        if acquired:
+            _write_state(fd, state)
+        yield acquired
+
+
+def set_service_state(path: Path, state: str) -> None:
+    """Record what the holder of the service lock does next (the caller holds the lock)."""
+    try:
+        fd = os.open(_sidecar_path(path, ".service.lock"), os.O_WRONLY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        _write_state(fd, state)
+    finally:
+        os.close(fd)
+
+
+def service_state(path: Path) -> str:
+    """The state the current holder of the service lock recorded ('' when unknown)."""
+    try:
+        fd = os.open(
+            _sidecar_path(path, ".service.lock"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        )
+    except OSError:
+        return ""
+    try:
+        return os.pread(fd, _SERVICE_STATE_BYTES, 0).decode("ascii", "replace").strip()
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+
+
+def _write_state(fd: int, state: str) -> None:
+    try:
+        os.pwrite(fd, state.encode("ascii").ljust(_SERVICE_STATE_BYTES), 0)
+    except OSError:
+        pass
+
+
+def _sidecar_path(path: Path, suffix: str) -> Path:
     path = Path(path).resolve()
-    lock_path = path.with_name(path.name + ".worker.lock")
+    return path.with_name(path.name + suffix)
+
+
+@contextmanager
+def _sidecar_lock(path: Path, suffix: str):
+    _require_worker_db(path)
+    lock_path = _sidecar_path(path, suffix)
     flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(lock_path, flags, 0o600)
     try:
@@ -583,9 +654,9 @@ def worker_lock(path: Path):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            yield False
+            yield False, fd
         else:
-            yield True
+            yield True, fd
     finally:
         os.close(fd)
 
@@ -600,12 +671,20 @@ class MigrationWALSetupError(sqlite3.OperationalError):
 
 
 @contextmanager
-def open_db(path: Path, *, read_only: bool = False, create: bool = True):
+def open_db(
+    path: Path,
+    *,
+    read_only: bool = False,
+    create: bool = True,
+    busy_timeout: float | None = None,
+):
+    """Open the store; busy_timeout (seconds) overrides how long a locked database is awaited."""
     conn = _connect_db(path, read_only=read_only, create=create)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 5000")
+        timeout_ms = 5000 if busy_timeout is None else max(0, int(busy_timeout * 1000))
+        conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
         conn.execute("PRAGMA cache_size = -4096")
         conn.execute("PRAGMA mmap_size = 0")
         conn.execute("PRAGMA temp_store = MEMORY")
@@ -658,7 +737,8 @@ _OPEN_RETRY_SECONDS = 5.0
 _TRANSIENT_CODES = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
 
 
-def _is_transient(exc: sqlite3.Error) -> bool:
+def is_transient_error(exc: BaseException) -> bool:
+    """Whether exc is SQLITE_BUSY or SQLITE_LOCKED (another connection holds a lock)."""
     code = getattr(exc, "sqlite_errorcode", None)
     return isinstance(code, int) and (code & 0xFF) in _TRANSIENT_CODES
 
@@ -670,7 +750,7 @@ def _retry_transient(operation, deadline: float):
         try:
             return operation()
         except sqlite3.OperationalError as exc:
-            if not _is_transient(exc) or time.monotonic() >= deadline:
+            if not is_transient_error(exc) or time.monotonic() >= deadline:
                 raise
         time.sleep(delay)
         delay = min(delay * 2, 0.1)
@@ -781,9 +861,53 @@ def read_index_state(conn: sqlite3.Connection) -> IndexState | None:
     return store_id, generation, token, schema_version
 
 
+# Chunks a transcription worker still has to process: pending chunks of recordings whose audio
+# is kept, plus chunks left in processing by an interrupted worker. Alias c is chunks, r is
+# recordings (joined on r.id = c.recording_id).
+QUEUED_CHUNK_CONDITION = "c.state = 'processing' OR (c.state = 'pending' AND r.deleted_at IS NULL)"
+
+
+def queued_chunk_count(conn: sqlite3.Connection) -> int:
+    return conn.execute(
+        f"""SELECT COUNT(*) FROM chunks c JOIN recordings r ON r.id = c.recording_id
+        WHERE {QUEUED_CHUNK_CONDITION}"""
+    ).fetchone()[0]
+
+
+def has_queued_chunks(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            f"""SELECT 1 FROM chunks c JOIN recordings r ON r.id = c.recording_id
+            WHERE {QUEUED_CHUNK_CONDITION} LIMIT 1"""
+        ).fetchone()
+        is not None
+    )
+
+
+def store_id(conn: sqlite3.Connection) -> str | None:
+    """The random ID of this store (kept across backups and restores of the same file)."""
+    try:
+        row = conn.execute("SELECT store_id FROM index_state WHERE id = 1").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return row[0] if row is not None and isinstance(row[0], str) else None
+
+
 # Callers group related writes with 'with conn:' and commit or roll back together.
 def create_session(conn: sqlite3.Connection, started_at: float) -> int:
     return conn.execute("INSERT INTO sessions(started_at) VALUES (?)", (started_at,)).lastrowid
+
+
+def delete_empty_session(conn: sqlite3.Connection, session_id: int) -> bool:
+    """Delete a closed session that never got a recording; return whether it was deleted."""
+    return (
+        conn.execute(
+            """DELETE FROM sessions WHERE id=? AND ended_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM recordings WHERE session_id=?)""",
+            (session_id, session_id),
+        ).rowcount
+        == 1
+    )
 
 
 def end_session(conn: sqlite3.Connection, session_id: int, ended_at: float) -> bool:

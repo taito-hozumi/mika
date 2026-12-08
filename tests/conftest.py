@@ -2,6 +2,8 @@ import wave
 
 import pytest
 
+from mika import recorder
+
 
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):
@@ -16,9 +18,13 @@ def isolated_home(tmp_path, monkeypatch):
         monkeypatch.setenv(key, str(tmp_path / suffix))
     for key in (
         "MIKA_ASR_MODEL",
+        "MIKA_ASR_MODEL_PATH",
+        "MIKA_ASR_LANGUAGE",
         "MIKA_ASR_RESIDENCY",
         "MIKA_ASR_IDLE_RELEASE_SECONDS",
         "MIKA_VAD_ENABLED",
+        "MIKA_VAD_MODEL_PATH",
+        "MIKA_RECORDER",
         "MIKA_AUDIO_RETENTION_DAYS",
         "MIKA_EMBEDDING_MODEL",
         "MIKA_EMBEDDING_MODEL_PATH",
@@ -26,6 +32,9 @@ def isolated_home(tmp_path, monkeypatch):
         "MIKA_AGENT_LOGS_ENABLED",
     ):
         monkeypatch.delenv(key, raising=False)
+    # Never pick up a mika-recorder installed on this machine or built in this checkout.
+    monkeypatch.setattr(recorder, "_path_helper", lambda: None)
+    monkeypatch.setattr(recorder, "_checkout_helper", lambda: None)
 
 
 @pytest.fixture

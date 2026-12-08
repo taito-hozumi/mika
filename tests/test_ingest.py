@@ -199,3 +199,86 @@ def test_accepts_extensible_pcm_and_padded_metadata(write_wav):
     path.write_bytes(b"RIFF" + struct.pack("<I", len(chunks)) + chunks)
     assert output(add(1, "1/file.wav")) == {"recording_id": 1}
     assert snapshot(config)["chunks"] == [(1, 1, 0, 1 / 16_000, "pending")]
+
+
+def test_unreadable_wav_is_a_temporary_error_not_an_invalid_file(write_wav):
+    from mika import ingest as module
+
+    config = load_config()
+    output(ingest("start", "--started-at", 100))
+    path = write_wav(config.audio_dir / "1/mic.wav", 16)
+    before = snapshot(config)
+    path.chmod(0)
+    try:
+        with pytest.raises(module.RecordingReadError) as raised:
+            module.add(config, 1, "mic", 101, "1/mic.wav")
+        assert not isinstance(raised.value, ValueError)
+        # The command keeps its contract: exit status 1 and a reason on stderr.
+        assert_failed(add(1, "1/mic.wav"), "cannot read the WAV file now")
+        assert snapshot(config) == before
+    finally:
+        path.chmod(0o600)
+    assert output(add(1, "1/mic.wav")) == {"recording_id": 1}
+
+
+def _session_with_a_wav(write_wav):
+    from mika import ingest as ingest_module
+
+    config = load_config()
+    session = ingest_module.start(config, 100)
+    write_wav(config.audio_dir / f"{session}/mic.wav", 1_600)
+    with db.open_db(config.db_path) as conn:
+        store = db.store_id(conn)
+    return config, session, store
+
+
+@pytest.mark.parametrize("differs", ["store", "start", "missing"])
+def test_writes_with_an_expectation_check_it_in_their_transaction(write_wav, differs):
+    from mika import ingest as ingest_module
+
+    config, session, store = _session_with_a_wav(write_wav)
+    expect = (store, 100.0)
+    if differs == "store":
+        expect = ("another-store", 100.0)
+    elif differs == "start":
+        expect = (store, 100.5)
+    else:
+        with db.open_db(config.db_path) as conn, conn:
+            conn.execute("DELETE FROM sessions")
+    before = snapshot(config)
+    with pytest.raises(ingest_module.SessionMismatchError):
+        ingest_module.add(config, session, "mic", 100, f"{session}/mic.wav", expect=expect)
+    with pytest.raises(ingest_module.SessionMismatchError):
+        ingest_module.end(config, session, 101, expect=expect)
+    with pytest.raises(ingest_module.SessionMismatchError):
+        ingest_module.discard_empty(config, session, expect=expect)
+    assert snapshot(config) == before
+
+
+def test_matching_expectation_writes_as_before(write_wav):
+    from mika import ingest as ingest_module
+
+    config, session, store = _session_with_a_wav(write_wav)
+    expect = (store, 100.0)
+    ingest_module.add(config, session, "mic", 100, f"{session}/mic.wav", expect=expect)
+    assert ingest_module.end(config, session, 101, expect=expect) == session
+
+
+def test_cli_checks_the_session_only_when_asked(write_wav):
+    config, session, store = _session_with_a_wav(write_wav)
+    check = ["--store-id", "another-store", "--session-started-at", "100"]
+    assert_failed(
+        ingest(*add_args(session, f"{session}/mic.wav"), *check), "was replaced or restored"
+    )
+    assert_failed(ingest("end", "--session-id", session, "--ended-at", "150", *check), "replaced")
+    half = ingest(*add_args(session, f"{session}/mic.wav"), "--store-id", store)
+    assert half.returncode == 2 and "go together" in half.stderr
+    matching = ["--store-id", store, "--session-started-at", "100"]
+    assert output(ingest(*add_args(session, f"{session}/mic.wav"), *matching)) == {
+        "recording_id": 1
+    }
+    assert output(end(session)) == {"session_id": session}
+
+
+def add_args(session, path):
+    return ["add", "--session-id", session, "--track", "mic", "--started-at", "101", "--path", path]

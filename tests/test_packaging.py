@@ -16,3 +16,83 @@ def test_build_targets_include_every_public_module():
         modules = {f"/mika/{path.name}" for path in (root / "mika").glob("*.py")}
     assert set(targets["wheel"]["include"]) == modules
     assert modules <= set(targets["sdist"]["include"])
+
+
+def test_sdist_includes_the_recorder_sources():
+    root = Path(__file__).resolve().parents[1]
+    config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    include = set(config["tool"]["hatch"]["build"]["targets"]["sdist"]["include"])
+    if (root / ".git").exists():
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "recorder"], cwd=root, text=True
+        )
+        paths = [Path(path) for path in tracked.split("\0") if path]
+    else:
+        paths = [
+            path.relative_to(root)
+            for path in (root / "recorder").rglob("*")
+            if path.is_file() and ".build" not in path.relative_to(root).parts
+        ]
+    files = {f"/{path.as_posix()}" for path in paths if ".build" not in path.parts}
+    assert "/recorder/Package.swift" in files
+    assert files <= include
+    assert not any("/.build" in item for item in include)
+    assert {"/recorder/PROTOCOL.md", "/recorder/README.md", "/recorder/scripts/smoke.py"} <= files
+
+
+def _lock_packages(root: Path) -> dict[str, list[dict]]:
+    lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+    packages: dict[str, list[dict]] = {}
+    for package in lock["package"]:
+        packages.setdefault(package["name"], []).append(package)
+    return packages
+
+
+def _closure(packages: dict[str, list[dict]], roots: list[str]) -> set[str]:
+    """Every locked package reachable from roots, across versions, markers and extras."""
+    seen: set[str] = set()
+    pending = list(roots)
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for package in packages[name]:
+            dependencies = list(package.get("dependencies", []))
+            for extra in package.get("optional-dependencies", {}).values():
+                dependencies += extra
+            pending += [dependency["name"] for dependency in dependencies]
+    return seen
+
+
+def test_lock_keeps_heavy_ml_frameworks_out():
+    root = Path(__file__).resolve().parents[1]
+    packages = _lock_packages(root)
+    forbidden = {"torch", "torchaudio", "transformers", "sentence-transformers", "silero-vad"}
+    assert not forbidden & set(packages)
+    (project,) = packages["mika"]
+    assert project.get("dependencies", []) == []
+    extras = project["optional-dependencies"]
+    asr = {dependency["name"] for dependency in extras["asr"]}
+    assert asr == {"mlx-qwen3-asr", "numpy", "onnxruntime"}
+    assert not forbidden & _closure(packages, sorted(asr))
+    assert not forbidden & _closure(packages, [d["name"] for d in extras["search"]])
+    assert [package["version"] for package in packages["mlx-qwen3-asr"]] == ["0.4.4"]
+
+
+def test_sdist_includes_every_test_file():
+    root = Path(__file__).resolve().parents[1]
+    config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    include = set(config["tool"]["hatch"]["build"]["targets"]["sdist"]["include"])
+    if (root / ".git").exists():
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "tests"], cwd=root, text=True
+        )
+        files = {f"/{path}" for path in tracked.split("\0") if path}
+    else:
+        files = {
+            f"/{path.relative_to(root).as_posix()}"
+            for path in (root / "tests").rglob("*")
+            if path.is_file() and "__pycache__" not in path.parts
+        }
+    assert files <= include

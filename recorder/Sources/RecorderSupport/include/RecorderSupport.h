@@ -1,0 +1,67 @@
+#pragma once
+
+#include <CoreAudio/CoreAudioTypes.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#pragma clang assume_nonnull begin
+
+typedef struct MikaAudioRing MikaAudioRing;
+
+typedef struct {
+    const float *samples;
+    const uint32_t *group_widths;
+    uint32_t groups;
+    uint32_t frames;
+    uint64_t host_time;
+    uint64_t arrival_host_time;
+    uint64_t arrival_continuous_time;
+    uint64_t dropped_frames;
+} MikaAudioSlot;
+
+// capacity: how many batches (callbacks) can wait. max_frames: the largest batch accepted.
+// total_frames (at least max_frames): the frames all waiting batches share.
+MikaAudioRing *_Nullable mika_ring_create(
+    uint32_t capacity, uint32_t max_frames, uint32_t total_frames, uint32_t channels
+);
+void mika_ring_destroy(MikaAudioRing *ring);
+size_t mika_ring_storage_bytes(const MikaAudioRing *ring);
+
+// Only the audio callback may push. Only the consumer may peek and pop.
+// A peeked slot's data remains valid until the consumer pops it.
+void mika_ring_push(MikaAudioRing *ring, const AudioBufferList *buffers, const AudioTimeStamp *time);
+const MikaAudioSlot *_Nullable mika_ring_peek(MikaAudioRing *ring);
+void mika_ring_pop(MikaAudioRing *ring);
+uint64_t mika_ring_dropped(const MikaAudioRing *ring);
+bool mika_ring_changed(const MikaAudioRing *ring);
+void mika_ring_mark_changed(MikaAudioRing *ring);
+
+int mika_block_stop_signals(void);
+int mika_wait_for_stop_signal(void);
+bool mika_stop_requested(void);
+void mika_request_stop(void);
+
+#pragma clang assume_nonnull end
+
+#ifdef __OBJC__
+#import <AVFoundation/AVFoundation.h>
+#import <CoreAudio/CoreAudio.h>
+
+AVAudioInputNode *_Nullable mika_microphone_input(
+    AVAudioEngine *_Nonnull engine, AVAudioFormat *_Nullable *_Nonnull format,
+    NSString *_Nullable *_Nonnull failure
+);
+NSString *_Nullable mika_install_microphone_tap(
+    AVAudioInputNode *_Nonnull input, AVAudioNodeTapBlock _Nonnull tap
+);
+NSString *_Nullable mika_start_microphone_engine(AVAudioEngine *_Nonnull engine);
+
+typedef struct MikaPropertyListener MikaPropertyListener;
+MikaPropertyListener *_Nullable mika_add_property_listener(
+    AudioObjectID object, const AudioObjectPropertyAddress *_Nonnull address,
+    dispatch_queue_t _Nonnull queue, AudioObjectPropertyListenerBlock _Nonnull callback,
+    OSStatus *_Nonnull status
+);
+OSStatus mika_remove_property_listener(MikaPropertyListener *_Nonnull listener, dispatch_queue_t _Nonnull queue);
+#endif

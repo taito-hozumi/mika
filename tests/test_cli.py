@@ -15,7 +15,7 @@ def test_version(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out == "mika 0.0.1\n"
+    assert capsys.readouterr().out == "mika 0.1.0\n"
 
 
 def test_no_arguments_prints_the_same_help_as_help_flag(capsys):
@@ -89,6 +89,7 @@ def test_status_existing_db(capsys):
 def supported_platform(monkeypatch):
     monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(cli.platform, "mac_ver", lambda: ("15.1", ("", "", ""), "arm64"))
 
 
 def test_doctor_ok(supported_platform, capsys):
@@ -97,9 +98,30 @@ def test_doctor_ok(supported_platform, capsys):
     cfg.config_path.touch()
     cfg.data_dir.mkdir()
     assert cli.main(["doctor"]) == 0
-    assert (
-        len([line for line in capsys.readouterr().out.splitlines() if line.startswith("OK")]) == 8
-    )
+    lines = capsys.readouterr().out.splitlines()
+    assert len([line for line in lines if line.startswith("OK")]) == 9
+    assert not [line for line in lines if line.startswith("NG")]
+    # Transcription and recording are not set up yet: warnings, not failures.
+    assert [line.split(";")[0] for line in lines if line.startswith("WARN")] == [
+        "WARN ASR model: not configured",
+        "WARN VAD model: not configured",
+        "WARN Recording helper not found",
+    ]
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_doctor_warns_about_audio_directories_it_can_never_clean(supported_platform, capsys, count):
+    cfg = load_config()
+    for session in range(1, count + 1):
+        directory = cfg.audio_dir / str(session)
+        directory.mkdir(parents=True)
+        (directory / ".mika-recording.lock").write_bytes(b"{damaged")
+    (cfg.audio_dir / "7").mkdir()  # no lock file: not reported
+    assert cli.main(["doctor"]) == 0
+    (line,) = [line for line in capsys.readouterr().out.splitlines() if "lock file" in line]
+    noun = "directory has" if count == 1 else "directories have"
+    assert line.startswith(f"WARN {count} audio {noun} a lock file Mika cannot read")
+    assert line.endswith(f"(for example {cfg.audio_dir / '1'})")
 
 
 def test_doctor_missing_is_warning(supported_platform, tmp_path, capsys):
@@ -323,7 +345,7 @@ def test_doctor_reports_files_without_loading_the_model(
 def test_search_loaders_require_the_search_extra(monkeypatch, tmp_path):
     monkeypatch.setenv("MIKA_EMBEDDING_MODEL_PATH", str(_model_dir(tmp_path / "ruri")))
     monkeypatch.setattr(cli, "_missing_search_modules", lambda: ["onnxruntime"])
-    with pytest.raises(ConfigError, match="uv sync --extra search"):
+    with pytest.raises(ConfigError, match="uv sync --locked --extra mcp --extra search"):
         cli._embedding_loader(load_config().search)
 
 
@@ -605,3 +627,117 @@ def test_index_and_mcp_share_key_and_reindex_when_model_changes(
                 key,
             ]
     assert mcp_keys[0] != mcp_keys[1]
+
+
+@pytest.fixture
+def fake_recorder_helper(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    source = Path(__file__).with_name("fake_recorder.py").read_text(encoding="utf-8")
+    helper = tmp_path / "bin" / "mika-recorder"
+    helper.parent.mkdir()
+    helper.write_text(f"#!{sys.executable}\n{source}")
+    helper.chmod(0o755)
+    monkeypatch.setenv("MIKA_RECORDER", str(helper))
+    return helper
+
+
+def _transcription_models(tmp_path, monkeypatch):
+    from mika.asr_backend import ASR_REQUIRED_FILES
+
+    model = tmp_path / "qwen"
+    model.mkdir()
+    for name in ASR_REQUIRED_FILES:
+        (model / name).write_text("{}")
+    (model / "model.safetensors").write_bytes(b"")
+    vad = tmp_path / "silero.onnx"
+    vad.write_bytes(b"onnx")
+    monkeypatch.setenv("MIKA_ASR_MODEL_PATH", str(model))
+    monkeypatch.setenv("MIKA_VAD_MODEL_PATH", str(vad))
+    monkeypatch.setenv("MIKA_ASR_LANGUAGE", "Japanese")
+    return model, vad
+
+
+def test_doctor_checks_transcription_and_recording(
+    supported_platform, fake_recorder_helper, tmp_path, monkeypatch, capsys
+):
+    from mika import asr_backend
+
+    model, vad = _transcription_models(tmp_path, monkeypatch)
+    monkeypatch.setattr(asr_backend, "missing_modules", lambda names: [])
+    assert cli.main(["doctor"]) == 0
+    output = capsys.readouterr().out
+    assert (
+        f"OK   ASR model files present: Qwen3-ASR-1.7B-8bit at {model} (language: Japanese;"
+        in output
+    )
+    assert f"OK   VAD model file present: {vad}" in output
+    assert "OK   macOS 14.2 or later for recording (15.1)" in output
+    assert f"OK   Recording helper: {fake_recorder_helper} (mika-recorder 0.1.0)" in output
+    assert "OK   Microphone permission: authorized" in output
+    assert "OK   System audio permission: checked when recording starts" in output
+
+
+def test_doctor_reports_transcription_and_recording_problems(
+    supported_platform, fake_recorder_helper, tmp_path, monkeypatch, capsys
+):
+    from mika import asr_backend
+
+    _transcription_models(tmp_path, monkeypatch)
+    monkeypatch.setattr(asr_backend, "missing_modules", lambda names: ["mlx_qwen3_asr"])
+    monkeypatch.setattr(cli.platform, "mac_ver", lambda: ("14.1", ("", "", ""), "arm64"))
+    monkeypatch.setenv(
+        "FAKE_RECORDER_CHECK",
+        '{"event":"check","supported":true,"mic":"denied","system":"denied"}',
+    )
+    assert cli.main(["doctor"]) == 1
+    output = capsys.readouterr().out
+    assert (
+        "NG   asr extra missing (mlx_qwen3_asr); uv sync --locked --extra mcp --extra asr" in output
+    )
+    assert "NG   macOS 14.2 or later for recording (14.1)" in output
+    assert "NG   Microphone permission: denied" in output
+    assert "WARN System audio permission: denied" in output
+
+
+def test_doctor_warns_about_a_helper_of_another_version(
+    supported_platform, fake_recorder_helper, tmp_path, monkeypatch, capsys
+):
+    _transcription_models(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_RECORDER_VERSION", "0.0.9")
+    cli.main(["doctor"])
+    output = capsys.readouterr().out
+    assert (
+        f"WARN Recording helper {fake_recorder_helper} reports 'mika-recorder 0.0.9', but this "
+        "Mika expects 'mika-recorder 0.1.0'; rebuild it with: swift build -c release "
+        "--package-path recorder"
+    ) in output
+    assert "OK   Recording helper:" not in output
+
+
+@pytest.mark.parametrize(
+    ("setting", "message"),
+    [
+        ("asr", "NG   ASR model: model file config.json is missing"),
+        ("vad", "NG   VAD model: VAD model file does not exist"),
+        ("helper", "NG   Recording helper: MIKA_RECORDER: not an executable file"),
+        ("unsupported", "NG   Recording unsupported: needs macOS 14.2"),
+    ],
+)
+def test_doctor_reports_unusable_paths(
+    supported_platform, fake_recorder_helper, tmp_path, monkeypatch, capsys, setting, message
+):
+    model, vad = _transcription_models(tmp_path, monkeypatch)
+    if setting == "asr":
+        (model / "config.json").unlink()
+    elif setting == "vad":
+        vad.unlink()
+    elif setting == "helper":
+        fake_recorder_helper.chmod(0o644)
+    else:
+        monkeypatch.setenv(
+            "FAKE_RECORDER_CHECK",
+            '{"event":"check","supported":false,"reason":"needs macOS 14.2"}',
+        )
+    assert cli.main(["doctor"]) == 1
+    assert message in capsys.readouterr().out
