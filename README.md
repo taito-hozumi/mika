@@ -19,8 +19,9 @@ wire in your own transcription backend.
 
 Version 0.1.0 is an early developer preview. Mika records from the command line
 and transcribes on your Mac with models you download in advance yourself. There
-is no menu bar app yet. See [Known limitations](#known-limitations) before you
-rely on it.
+is no menu bar app in this repository yet; the author already uses a menu bar
+version day to day and plans to split it out and release it in the next update.
+See [Known limitations](#known-limitations) before you rely on it.
 
 | Area | Status |
 | --- | --- |
