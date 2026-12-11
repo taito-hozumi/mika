@@ -93,32 +93,59 @@ struct CaptureWatchdog {
     }
 }
 
+/// Reopening one track after its capture changed. The reopen has one deadline, five
+/// seconds after the change that started it, which lasts until the reopened capture
+/// delivers its first batch: retries after a failure that may clear
+/// (`CaptureFormatUnavailable`), and a reopened capture that stops again (an abnormal stop,
+/// another change) before any audio arrived, all share it instead of starting over. Past
+/// the deadline the reopen fails with the last reason.
 struct CaptureReopen {
     enum Result {
         case waiting, stalled, reopened
     }
 
-    private let deadline: UInt64
+    static let window = 5.0
+    /// The least time a capture that has just started gets for its first batch, when it
+    /// started close to the deadline.
+    static let firstBatchGrace = 1.0
+
+    let deadline: UInt64
     private var nextAttempt: UInt64
-    private var unavailable: CaptureFormatUnavailable?
+    private var failure: (any Error)?
+    private var openedAt: UInt64?
 
     init(now: UInt64 = mach_continuous_time()) {
-        deadline = now + AVAudioTime.hostTime(forSeconds: 5)
+        deadline = now + AVAudioTime.hostTime(forSeconds: Self.window)
         nextAttempt = now
     }
 
     mutating func poll(at time: UInt64, open: () throws -> Void) throws -> Result {
-        if let unavailable, time >= deadline { throw unavailable }
+        if let failure, time >= deadline { throw failure }
         guard time >= nextAttempt else { return .waiting }
         do {
             try open()
+            openedAt = time
             return .reopened
         } catch let error as CaptureFormatUnavailable {
-            let firstFailure = unavailable == nil
-            unavailable = error
+            let firstFailure = failure == nil
+            failure = error
             nextAttempt = time + AVAudioTime.hostTime(forSeconds: 0.1)
             return firstFailure ? .stalled : .waiting
         }
+    }
+
+    /// The reopened capture changed again before delivering any audio: reopen again, within
+    /// the same deadline.
+    mutating func stoppedBeforeAudio(at time: UInt64) {
+        failure = RecorderError("The input stopped again before delivering any audio.")
+        nextAttempt = time
+        openedAt = nil
+    }
+
+    /// Whether a reopened capture that has delivered no batch yet has run out of time.
+    func expiredBeforeAudio(at time: UInt64) -> Bool {
+        guard let openedAt else { return false }
+        return time >= max(deadline, openedAt + AVAudioTime.hostTime(forSeconds: Self.firstBatchGrace))
     }
 }
 
@@ -130,6 +157,8 @@ final class Recorder {
         var watchdog = CaptureWatchdog()
         var reportedDrops: UInt64 = 0
         var failed = false
+        /// The reopen this capture came from, until its first batch arrives.
+        var recovery: CaptureReopen?
 
         init(device: any DeviceCapture, inbox: AudioInbox, converter: PCMConverter) {
             self.device = device
@@ -145,6 +174,8 @@ final class Recorder {
     private let writers: [Track: TrackWriter]
     private var captures: [Track: ActiveCapture] = [:]
     private var reopening: [Track: CaptureReopen] = [:]
+    private var readySent = false
+    private var micNotice = MicrophoneNotice()
 
     init(options: RecordOptions, output: EventOutput) {
         self.options = options
@@ -197,6 +228,8 @@ final class Recorder {
             "event": "ready", "version": version,
             "tracks": tracks.map(\.rawValue), "synthetic": options.synthetic != nil,
         ])
+        readySent = true
+        try emitMicrophoneWarning()
     }
 
     private func runSynthetic(_ synthetic: Synthetic) throws {
@@ -249,7 +282,8 @@ final class Recorder {
 
     private func startCapture(_ track: Track) throws {
         guard let writer = writers[track] else { return }
-        let device: any DeviceCapture = track == .mic ? MicrophoneCapture() : SystemCapture()
+        let microphone = track == .mic ? MicrophoneCapture(pinnedUID: options.micDevice) : nil
+        let device: any DeviceCapture = microphone ?? SystemCapture()
         do {
             let inbox = try device.start()
             let converter = try PCMConverter(rate: inbox.rate, writer: writer)
@@ -258,6 +292,21 @@ final class Recorder {
             device.stop()
             throw error
         }
+        if let choice = microphone?.choice {
+            let device = choice.device
+            diagnostic(
+                "Microphone: \"\(device.name)\" [\(AudioTransport.describe(device.transport))], " +
+                    "\(device.inputChannels) channel(s), \(choice.reasonCode)."
+            )
+            micNotice.opened(choice)
+            try emitMicrophoneWarning()
+        }
+    }
+
+    /// The `mic_fallback` warning goes out after `ready`, once per change of microphone.
+    private func emitMicrophoneWarning() throws {
+        guard readySent, let message = micNotice.take() else { return }
+        try writers[.mic]?.warn("mic_fallback", message)
     }
 
     private func runDevices() throws {
@@ -273,7 +322,15 @@ final class Recorder {
                     } catch {
                         throw RecorderError("Could not reopen \(track.rawValue) capture: \(error.localizedDescription)")
                     }
-                    reopening[track] = result == .reopened ? nil : reopen
+                    if result == .reopened {
+                        reopening[track] = nil
+                        // Only the microphone keeps the reopen's deadline until its first batch.
+                        // System audio legitimately delivers nothing while no app plays, so it
+                        // stays on the watchdog's `stalled` warning as in protocol v1.
+                        if track == .mic { captures[track]?.recovery = reopen }
+                    } else {
+                        reopening[track] = reopen
+                    }
                     if result == .stalled {
                         try writer.warn("stalled", "Waiting up to 5 seconds for the audio input format to return.")
                     }
@@ -283,6 +340,10 @@ final class Recorder {
                 try drain(capture, writer: writer)
                 if capture.inbox.formatChanged {
                     try restart(track, capture: capture, writer: writer)
+                } else if let recovery = capture.recovery, recovery.expiredBeforeAudio(at: mach_continuous_time()) {
+                    throw RecorderError(
+                        "Could not reopen \(track.rawValue) capture: no audio arrived from the reopened input within 5 seconds."
+                    )
                 } else if capture.watchdog.stalled(at: mach_continuous_time()) {
                     try writer.warn("stalled", "No audio batches have arrived for 5 seconds.")
                 }
@@ -299,7 +360,13 @@ final class Recorder {
         try writer.interrupt()
         captures[track] = nil
         try writer.warn("device_changed", "Capture configuration changed. Reopening the audio input.")
-        reopening[track] = CaptureReopen()
+        if var pending = capture.recovery {
+            // Stopped again before any audio arrived: keep the deadline of the first change.
+            pending.stoppedBeforeAudio(at: mach_continuous_time())
+            reopening[track] = pending
+        } else {
+            reopening[track] = CaptureReopen()
+        }
     }
 
     private func drain(_ capture: ActiveCapture, writer: TrackWriter) throws {
@@ -307,6 +374,7 @@ final class Recorder {
         for _ in 0..<capture.inbox.capacity {
             guard let batch = capture.inbox.pop(clock: clock) else { break }
             capture.watchdog.received(at: batch.arrivalTime)
+            capture.recovery = nil
             do {
                 try capture.converter.append(batch)
             } catch {
@@ -320,5 +388,29 @@ final class Recorder {
             capture.reportedDrops = dropped
             try writer.warn("overrun", "Capture buffer overran and dropped \(count) input frames.")
         }
+    }
+}
+
+/// Decides when the opened microphone deserves a `mic_fallback` warning: when it is not the
+/// one the recorder would normally use, and only once while the same device stays in the
+/// same warning state. Reopening the same device (for a format change, say) or a new reason
+/// for the same fallback does not warn again.
+struct MicrophoneNotice {
+    private var lastUID: String?
+    private var lastWarned = false
+    private var pending: String?
+
+    mutating func opened(_ choice: MicrophoneSelection.Choice) {
+        let warned = choice.needsWarning
+        if choice.device.uid != lastUID || warned != lastWarned {
+            pending = warned ? choice.summary : nil
+        }
+        lastUID = choice.device.uid
+        lastWarned = warned
+    }
+
+    mutating func take() -> String? {
+        defer { pending = nil }
+        return pending
     }
 }

@@ -40,6 +40,39 @@ reports an error. A multichannel microphone uses the channel with the highest
 energy in each batch at its original gain. System stereo uses the average of
 the left and right channels.
 
+## Microphone selection
+
+The helper opens the microphone through Core Audio on the device it chooses and
+never follows the system default input blindly. It uses the device pinned with
+`--mic-device <UID>` while it is connected, otherwise the default input, except
+a Continuity Camera microphone from an iPhone or iPad: when macOS moves the
+default input there (for example when AirPods switch to another device), the
+helper records from the built-in microphone, or else a wired one, and emits a
+`mic_fallback` warning. Continuity microphones are never opened, nor are devices
+of unknown transport or with an input format the helper cannot take as it is.
+
+Aggregate devices are never opened as the microphone, because they can include a
+Continuity Camera microphone. When the default input is an aggregate device, the
+helper falls back as above; pinning one with `--mic-device` is an error. Pin the
+physical device instead.
+
+Bluetooth headsets are used only as the default input or when pinned. Virtual
+devices are used only when pinned: where their audio comes from cannot be
+checked, so the helper uses one only when you name it explicitly.
+
+While recording, the helper does not follow changes of the default input: the
+microphone it opened keeps recording when the default moves, for example to
+AirPods as they connect. To switch to another input, start recording again.
+
+To see the input devices and the microphone `record` would use, without opening
+any device:
+
+```sh
+recorder/.build/release/mika-recorder devices
+```
+
+See [Microphone selection](PROTOCOL.md#microphone-selection) for the details.
+
 ## Permissions
 
 The executable embeds `NSMicrophoneUsageDescription` for microphone access and

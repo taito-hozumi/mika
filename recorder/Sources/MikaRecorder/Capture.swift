@@ -89,7 +89,9 @@ final class AudioInbox: @unchecked Sendable {
     let capacity: Int
     private let channels: Int
     private let track: Track
-    private let ring: OpaquePointer
+    /// The C ring. Only the device's IO callback pushes into it (the microphone's C IOProc
+    /// directly, see `mika_ring_ioproc`); it lives as long as this inbox.
+    let ring: OpaquePointer
     private var consumedDrops: UInt64 = 0
 
     /// How much audio the ring holds while the recorder thread is busy (writing or
@@ -102,9 +104,9 @@ final class AudioInbox: @unchecked Sendable {
         track: Track, rate: Double, channels: Int, capacity: UInt32 = AudioInbox.slots,
         maxFrames: UInt32? = nil, totalFrames: UInt32? = nil, deviceBufferFrames: UInt32 = 0
     ) throws {
-        // AVAudioEngine taps may deliver up to 400 ms in one callback. Size the
-        // ring before installing the callback, with headroom for a half second per batch
-        // and room for at least two of the largest batches.
+        // Size the ring before installing the callback, with headroom for a half second
+        // per batch (or the device's reported IO buffer, if larger) and room for at least
+        // two of the largest batches.
         guard let halfSecond = UInt32(exactly: ceil(rate / 2)),
               let buffered = UInt32(exactly: ceil(rate * Self.bufferedSeconds)),
               let channelCount = UInt32(exactly: channels)
@@ -164,76 +166,15 @@ protocol DeviceCapture: AnyObject {
     func stop()
 }
 
+/// A capture that may become available again shortly (the recorder retries it for up to
+/// five seconds while reopening): no usable sample rate or channel count yet, or, for the
+/// microphone, no usable device while the device list settles.
 struct CaptureFormatUnavailable: LocalizedError {
     let track: Track
+    var detail: String? = nil
 
     var errorDescription: String? {
-        "The \(track.rawValue) input reports no usable sample rate or channel count."
-    }
-}
-
-final class MicrophoneCapture: DeviceCapture {
-    private let engine = AVAudioEngine()
-    private var tappedInput: AVAudioInputNode?
-    private var observer: NSObjectProtocol?
-
-    func start() throws -> AudioInbox {
-        var outputFormat: AVAudioFormat?
-        var failure: NSString?
-        guard let input = mika_microphone_input(engine, &outputFormat, &failure), let format = outputFormat else {
-            throw RecorderError("Could not read the microphone format: \(failure ?? "No audio input is available.")")
-        }
-        let channels = Int(format.channelCount)
-        let rate = format.sampleRate
-        guard channels > 0, rate.isFinite, rate > 0 else {
-            throw CaptureFormatUnavailable(track: .mic)
-        }
-        guard format.commonFormat == .pcmFormatFloat32,
-              format.streamDescription.pointee.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
-        else {
-            throw RecorderError("The microphone did not provide a usable PCM format.")
-        }
-
-        let inbox = try AudioInbox(track: .mic, rate: rate, channels: channels)
-        observer = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { _ in
-            inbox.markFormatChanged()
-        }
-
-        let installError = mika_install_microphone_tap(input) { buffer, timestamp in
-            let format = buffer.format
-            guard format.sampleRate == rate, format.channelCount == channels,
-                  format.commonFormat == .pcmFormatFloat32,
-                  format.streamDescription.pointee.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
-            else {
-                inbox.markFormatChanged()
-                return
-            }
-            var time = timestamp.audioTimeStamp
-            inbox.copy(buffer.audioBufferList, time: &time)
-        }
-        if let installError {
-            throw RecorderError("Could not install the microphone tap: \(installError)")
-        }
-        tappedInput = input
-        if let startError = mika_start_microphone_engine(engine) {
-            throw RecorderError("Could not start the microphone: \(startError)")
-        }
-        return inbox
-    }
-
-    func stop() {
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
-            self.observer = nil
-        }
-        if let tappedInput {
-            engine.stop()
-            tappedInput.removeTap(onBus: 0)
-            self.tappedInput = nil
-            engine.reset()
-        }
+        detail ?? "The \(track.rawValue) input reports no usable sample rate or channel count."
     }
 }
 
@@ -287,7 +228,8 @@ final class SystemCapture: DeviceCapture {
         // A tap-only aggregate keeps hardware microphone streams out of the IOProc.
         let composition: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Mika system audio",
-            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            // The prefix keeps the microphone selection from ever opening this device.
+            kAudioAggregateDeviceUIDKey: MicrophoneSelection.privateDeviceUIDPrefix + UUID().uuidString,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceTapListKey: [[
                 kAudioSubTapUIDKey: description.uuid.uuidString,

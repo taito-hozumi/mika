@@ -41,10 +41,12 @@ struct RecordOptions {
     let synthetic: Synthetic?
     let frequency: Double
     let duration: Double?
+    /// The UID of the microphone to record from while it is connected (`--mic-device`).
+    let micDevice: String?
 
     init(_ arguments: [String]) throws {
         let allowed = ["--source", "--out-dir", "--rotate-seconds", "--synthetic",
-                       "--synthetic-hz", "--duration"]
+                       "--synthetic-hz", "--duration", "--mic-device"]
         var values: [String: String] = [:]
         guard arguments.count.isMultiple(of: 2) else {
             throw RecorderError("Each record option requires a value.")
@@ -91,6 +93,7 @@ struct RecordOptions {
         } else {
             duration = nil
         }
+        micDevice = try micDeviceOption(values["--mic-device"])
         directory = try RecordDirectory(path: path)
     }
 }
@@ -154,4 +157,66 @@ func check(_ arguments: [String], output: EventOutput) throws {
         event["reason"] = "macOS 14.2 or later is required."
     }
     try output.emit(event)
+}
+
+func micDeviceOption(_ value: String?) throws -> String? {
+    guard let value else { return nil }
+    guard !value.isEmpty, value.count <= 1024, !value.contains(where: \.isNewline) else {
+        throw RecorderError("--mic-device must be a device UID as listed by mika-recorder devices.")
+    }
+    return value
+}
+
+private func transportValue(_ transport: UInt32?) -> Any {
+    transport.map(AudioTransport.code) ?? NSNull()
+}
+
+func inputDeviceReport(
+    _ devices: [AudioInputCandidate], pinnedUID: String?
+) -> [String: Any] {
+    var event: [String: Any] = [
+        "event": "devices",
+        "inputs": devices.map { device in
+            // The most permissive use: what `--mic-device` would allow.
+            let why = MicrophoneSelection.rejection(device, as: .pinned)
+            var input: [String: Any] = [
+                "uid": device.uid, "name": device.name,
+                "transport": transportValue(device.transport),
+                "input_channels": device.inputChannels, "default": device.isDefault,
+                "usable": why == nil,
+            ]
+            if let why {
+                input["unusable_reason"] = "It is never used because \(why)."
+            }
+            return input
+        },
+    ]
+    switch MicrophoneSelection.choose(from: devices, pinnedUID: pinnedUID) {
+    case .use(let choice):
+        event["mic"] = [
+            "uid": choice.device.uid, "name": choice.device.name,
+            "transport": transportValue(choice.device.transport),
+            "reason": choice.reasonCode, "message": choice.summary,
+        ]
+    case .unavailable(let message), .refused(let message):
+        event["mic"] = NSNull()
+        event["message"] = message
+    }
+    return event
+}
+
+/// Lists input devices and the microphone `record` would open. Reads properties only: it
+/// starts no IO, changes no device setting and shows no permission dialog.
+func devices(_ arguments: [String], output: EventOutput) throws {
+    var pinnedUID: String?
+    switch arguments.count {
+    case 0:
+        break
+    case 2 where arguments[0] == "--mic-device":
+        pinnedUID = try micDeviceOption(arguments[1])
+    default:
+        throw RecorderError("devices accepts only --mic-device <UID>.")
+    }
+    let inputs = InputDevices.visibleInputDevices().map(\.candidate)
+    try output.emit(inputDeviceReport(inputs, pinnedUID: pinnedUID))
 }

@@ -17,11 +17,13 @@ do {
         print("mika-recorder \(version)")
     case "check":
         try check(Array(arguments.dropFirst()), output: output)
+    case "devices":
+        try devices(Array(arguments.dropFirst()), output: output)
     case "record":
         let options = try RecordOptions(Array(arguments.dropFirst()))
         try Recorder(options: options, output: output).run()
     default:
-        throw RecorderError("Expected --version, check, or record.")
+        throw RecorderError("Expected --version, check, devices, or record.")
     }
 } catch {
     diagnostic(error.localizedDescription)

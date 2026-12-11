@@ -1,43 +1,6 @@
 #import "RecorderSupport.h"
 #include <stdlib.h>
 
-// AVAudioEngine can raise Objective-C exceptions if the device changes
-// during setup. Catch them here so the recorder can finalize other tracks.
-AVAudioInputNode *mika_microphone_input(
-    AVAudioEngine *engine, AVAudioFormat **format, NSString **failure
-) {
-    @try {
-        AVAudioInputNode *input = engine.inputNode;
-        *format = [input outputFormatForBus:0];
-        return input;
-    } @catch (NSException *exception) {
-        *failure = exception.reason ?: exception.name;
-        return nil;
-    }
-}
-
-NSString *mika_install_microphone_tap(AVAudioInputNode *input, AVAudioNodeTapBlock tap) {
-    @try {
-        [input installTapOnBus:0 bufferSize:1024 format:nil block:tap];
-        return nil;
-    } @catch (NSException *exception) {
-        return exception.reason ?: exception.name;
-    }
-}
-
-NSString *mika_start_microphone_engine(AVAudioEngine *engine) {
-    @try {
-        [engine prepare];
-        NSError *error = nil;
-        if ([engine startAndReturnError:&error]) {
-            return nil;
-        }
-        return error.localizedDescription ?: @"AVAudioEngine could not start.";
-    } @catch (NSException *exception) {
-        return exception.reason ?: exception.name;
-    }
-}
-
 // Swift bridges a closure to a fresh block on each call. Save the exact block
 // registered with Core Audio so listener removal uses the same identity.
 struct MikaPropertyListener {
