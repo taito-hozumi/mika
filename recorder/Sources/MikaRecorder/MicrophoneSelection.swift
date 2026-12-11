@@ -18,9 +18,21 @@ struct AudioInputCandidate: Equatable {
     var name: String
     /// `kAudioDevicePropertyTransportType`, or nil when Core Audio did not report it.
     var transport: UInt32?
-    var inputChannels: Int
+    /// Input channels, or nil when Core Audio could not read them (not the same as 0: such
+    /// a device may be the microphone, just not one that can be opened now).
+    var inputChannels: Int?
     var isDefault = false
     var format: Format = .supported
+}
+
+/// What Core Audio answered when the pinned UID was looked up directly
+/// (`kAudioHardwarePropertyTranslateUIDToDevice`), hidden devices included.
+enum PinnedLookup: Equatable {
+    case found(AudioInputCandidate)
+    /// Core Audio answered that no device has the UID.
+    case absent
+    /// The lookup itself failed, or found a device it could not read: says nothing either way.
+    case failed
 }
 
 /// Transport type IDs from `AudioHardwareBase.h`, as plain four-character codes.
@@ -103,7 +115,9 @@ enum AudioTransport {
 /// - Continuity microphones are never opened, not even when pinned.
 /// - Aggregate devices are never opened, whether pinned, the default or a fallback: their
 ///   sub-devices can include a Continuity microphone, and can change at any moment. Pinning
-///   one is an error; as the default, the automatic fallback applies.
+///   one is an error, decided before anything else about it (even with no input channels, or
+///   input channels that could not be read, and for the recorder's own private aggregate);
+///   as the default, the automatic fallback applies.
 /// - A device whose transport type is unknown or could not be read is never opened: it
 ///   could be anything, a Continuity microphone included.
 /// - A device whose input streams use a format the recorder cannot take as it is (see
@@ -116,9 +130,15 @@ enum AudioTransport {
 /// - The recorder's own private aggregate device (UID prefix `privateDeviceUIDPrefix`) is
 ///   never opened as a microphone.
 ///
-/// The choice is made when the `mic` track starts or reopens. While recording, a change of
-/// the default input or of the device list never moves the open microphone (see
-/// `stillAcceptable`).
+/// - The device chosen must be one that can be opened now: when its stream formats are not
+///   settled yet, or its input channels could not be read, the result is `.unavailable`
+///   rather than another microphone. Such a device is not passed over: `record` fails to
+///   start with that message (and `devices` reports no microphone with it), and a reopen
+///   retries it within its five seconds.
+///
+/// The choice is made when the `mic` track starts or reopens, and for `devices`, always by
+/// `choose`. While recording, a change of the default input or of the device list never
+/// moves the open microphone (see `stillAcceptable`).
 enum MicrophoneSelection {
     /// Prefix of the UIDs of the aggregate devices the recorder creates for itself.
     static let privateDeviceUIDPrefix = "org.mika.recorder.private."
@@ -133,6 +153,21 @@ enum MicrophoneSelection {
         Aggregate devices are not used as the microphone, because they can include a \
         Continuity Camera microphone. Pass the physical device instead.
         """
+
+    static let deviceListUnreadableMessage = "Core Audio could not list the audio devices."
+
+    static let pinnedLookupFailedMessage =
+        "Core Audio could not look up the selected microphone, so it cannot be opened yet; no other microphone is used instead."
+
+    /// The chosen device's input channels could not be read.
+    static func channelsUnreadableMessage(_ name: String) -> String {
+        "Core Audio could not read the input channels of the microphone \"\(name)\", so it cannot be opened yet."
+    }
+
+    /// The chosen device's input streams are not settled yet (usually in the middle of a change).
+    static func unsettledMessage(_ name: String) -> String {
+        "The microphone \"\(name)\" is changing its input format and cannot be opened yet."
+    }
 
     /// How a device came to be chosen, which decides what it may be.
     enum Use: Equatable {
@@ -204,7 +239,8 @@ enum MicrophoneSelection {
         case use(Choice)
         /// No device qualifies now; may change as devices settle.
         case unavailable(String)
-        /// The pinned device can never be used (an aggregate device): an error, not a fallback.
+        /// The pinned device can never be used (any aggregate device, the recorder's own
+        /// included): an error, not a fallback.
         case refused(String)
     }
 
@@ -218,7 +254,8 @@ enum MicrophoneSelection {
 
     /// Why the device may not be opened for the use, or nil when it may.
     static func rejection(_ device: AudioInputCandidate, as use: Use) -> String? {
-        guard device.inputChannels > 0 else { return "it has no input channels" }
+        // Unreadable channels are not a reason to pass a device over (see `choose`).
+        if let channels = device.inputChannels, channels <= 0 { return "it has no input channels" }
         guard !device.uid.hasPrefix(privateDeviceUIDPrefix) else { return "it is the recorder's own device" }
         let transport = device.transport
         switch AudioTransport.kind(transport) {
@@ -258,17 +295,78 @@ enum MicrophoneSelection {
         }
     }
 
-    static func choose(from devices: [AudioInputCandidate], pinnedUID: String? = nil) -> Result {
+    /// The microphone to open now. `devices` lists every alive visible device with a UID,
+    /// input channels or not, so that a pinned aggregate is refused even when its input
+    /// channels are 0 or could not be read. `pinnedLookup` is the pinned UID resolved
+    /// directly by Core Audio (`kAudioHardwarePropertyTranslateUIDToDevice`), which finds a
+    /// hidden device too: a hidden aggregate is refused as well, rather than reported as not
+    /// connected. A UID with the recorder's own prefix is refused before any lookup.
+    /// `record` (start and reopen) and `devices` both decide here.
+    static func choose(
+        from devices: [AudioInputCandidate], pinnedUID: String? = nil, pinnedLookup: PinnedLookup = .absent
+    ) -> Result {
+        let result = chooseAnyFormat(from: devices, pinnedUID: pinnedUID, pinnedLookup: pinnedLookup)
+        guard case .use(let choice) = result else { return result }
+        switch openability(choice.device, as: choice.use) {
+        case .openable: return result
+        case .notNow(let message): return .unavailable(message)
+        case .never: return .unavailable(unavailableMessage)  // `chooseAnyFormat` picks none of these
+        }
+    }
+
+    /// Whether a device may be opened now for a use: the one decision the selection, the
+    /// checks right before and right after IO starts, the open device's own change
+    /// listeners and `devices` all make.
+    enum Openability: Equatable {
+        case openable
+        /// Never for this use (`rejection`): Continuity, aggregate, unknown transport, no
+        /// input channels, an unsupported format, the recorder's own device, and so on.
+        case never(String)
+        /// Not now, and not a reason to pass the device over: its input channels could not
+        /// be read, or its stream formats are not settled.
+        case notNow(String)
+    }
+
+    static func openability(_ device: AudioInputCandidate, as use: Use) -> Openability {
+        if let why = rejection(device, as: use) { return .never(why) }
+        guard let channels = device.inputChannels else { return .notNow(channelsUnreadableMessage(device.name)) }
+        guard channels > 0, device.format == .supported else { return .notNow(unsettledMessage(device.name)) }
+        return .openable
+    }
+
+    /// A pinned UID refused before anything is listed or looked up: the recorder's own
+    /// private devices (aggregates). Nil when the UID may be looked up.
+    static func refusalBeforeLookup(pinnedUID: String?) -> String? {
+        guard let pinnedUID, pinnedUID.hasPrefix(privateDeviceUIDPrefix) else { return nil }
+        return aggregateMessage
+    }
+
+    private static func chooseAnyFormat(
+        from devices: [AudioInputCandidate], pinnedUID: String?, pinnedLookup: PinnedLookup
+    ) -> Result {
         var pinnedNote: String?
         if let pinnedUID, !pinnedUID.isEmpty {
+            // The recorder's own private devices are aggregates: refused without looking.
+            if let message = refusalBeforeLookup(pinnedUID: pinnedUID) {
+                return .refused(message)
+            }
+            if case .found(let resolved) = pinnedLookup, resolved.uid == pinnedUID, isAggregate(resolved) {
+                return .refused(aggregateMessage)
+            }
             if let pinned = devices.first(where: { $0.uid == pinnedUID }) {
-                if isAggregate(pinned) && !pinned.uid.hasPrefix(privateDeviceUIDPrefix) {
+                // Before the input channels or anything else: an aggregate is never a
+                // microphone, and pinning one is an error rather than a silent fallback.
+                if isAggregate(pinned) {
                     return .refused(aggregateMessage)
                 }
                 guard let why = rejection(pinned, as: .pinned) else {
                     return .use(Choice(device: pinned, reason: .pinned, pinnedNote: nil))
                 }
                 pinnedNote = "The selected microphone \"\(pinned.name)\" is never used because \(why)."
+            } else if pinnedLookup == .failed {
+                // Neither listed nor answered for: it may be a hidden aggregate, or simply
+                // there. Not "not connected": no other microphone is opened in its place.
+                return .unavailable(pinnedLookupFailedMessage)
             } else {
                 pinnedNote = "The selected microphone is not connected."
             }
@@ -281,7 +379,7 @@ enum MicrophoneSelection {
             }
             if isContinuity(current) {
                 reason = .defaultIsContinuity(current.name)
-            } else if current.inputChannels <= 0 || current.uid.hasPrefix(privateDeviceUIDPrefix) {
+            } else if (current.inputChannels ?? 1) <= 0 || current.uid.hasPrefix(privateDeviceUIDPrefix) {
                 reason = .noUsableDefault
             } else {
                 reason = .defaultNotUsable(current.name, why)
@@ -296,8 +394,9 @@ enum MicrophoneSelection {
         return .use(Choice(device: fallback, reason: reason, pinnedNote: pinnedNote))
     }
 
-    /// Whether the chosen device, as Core Audio reports it now (nil when it is gone), may
-    /// still be opened or kept open for the use it was chosen for. Used right before IO
+    /// Whether the chosen device, as Core Audio reports it now (nil when it is gone or cannot
+    /// be read), is still the same device (UID and transport) and `openability` says it can be
+    /// opened now (input channels known and positive, formats supported), so may still be opened or kept open for the use it was chosen for. Used right before IO
     /// starts and whenever the open device's own properties change.
     ///
     /// Whether the device is still the default input does not matter: while recording, a
@@ -307,7 +406,7 @@ enum MicrophoneSelection {
     /// notifications do not tell a user's choice from an automatic one. To use another
     /// input, start recording again.
     static func stillAcceptable(_ choice: Choice, now: AudioInputCandidate?) -> Bool {
-        guard let now, now.uid == choice.device.uid else { return false }
-        return rejection(now, as: choice.use) == nil
+        guard let now, now.uid == choice.device.uid, now.transport == choice.device.transport else { return false }
+        return openability(now, as: choice.use) == .openable
     }
 }

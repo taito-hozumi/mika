@@ -163,6 +163,96 @@ final class MicrophoneSelectionTests: XCTestCase {
         XCTAssertTrue(MicrophoneSelection.aggregateMessage.contains("Pass the physical device instead."))
     }
 
+    func testPinnedAggregateIsRefusedWhateverItsInputChannels() {
+        // Input channels 0, or unreadable (listed as 0): still refused, never "not connected"
+        // followed by another microphone.
+        for transport in [T.aggregate, T.autoAggregate] {
+            for channels in [0, 2] {
+                let devices = [device("agg", transport, channels: channels), device("builtin", T.builtIn, isDefault: true)]
+                XCTAssertEqual(
+                    MicrophoneSelection.choose(from: devices, pinnedUID: "agg"),
+                    .refused(MicrophoneSelection.aggregateMessage), "\(T.code(transport)) \(channels)"
+                )
+                let report = inputDeviceReport(devices, pinnedUID: "agg")
+                XCTAssertTrue(report["mic"] is NSNull)
+                XCTAssertEqual(report["message"] as? String, MicrophoneSelection.aggregateMessage)
+            }
+        }
+        // A pinned device without input channels that is not an aggregate: the automatic
+        // choice, with a note saying why.
+        let speaker = device("speaker", T.usb, channels: 0)
+        guard case .use(let choice) = MicrophoneSelection.choose(
+            from: [speaker, device("builtin", T.builtIn, isDefault: true)], pinnedUID: "speaker"
+        ) else { return XCTFail("No microphone chosen") }
+        XCTAssertEqual(choice.device.uid, "builtin")
+        XCTAssertTrue(choice.pinnedNote?.contains("no input channels") ?? false)
+        // `devices` lists only devices with input channels as inputs.
+        let report = inputDeviceReport([speaker, device("builtin", T.builtIn, isDefault: true)], pinnedUID: nil)
+        XCTAssertEqual((report["inputs"] as? [[String: Any]])?.compactMap { $0["uid"] as? String }, ["builtin"])
+    }
+
+    func testUnreadableChannelsAndDirectlyResolvedPins() throws {
+        let builtin = device("builtin", T.builtIn, isDefault: true)
+        var unknown = device("usb", T.usb, isDefault: true)
+        unknown.inputChannels = nil
+        // Unknown channels: not "no input channels", not passed over, not opened now.
+        XCTAssertNil(MicrophoneSelection.rejection(unknown, as: .defaultInput))
+        XCTAssertEqual(
+            MicrophoneSelection.choose(from: [unknown, device("builtin", T.builtIn)]),
+            .unavailable(MicrophoneSelection.channelsUnreadableMessage("Input usb"))
+        )
+        // Known 0 is still no input channels.
+        XCTAssertEqual(try chosen([device("usb", T.usb, channels: 0, isDefault: true), device("builtin", T.builtIn)]).device.uid, "builtin")
+        // The recorder's own UID prefix is refused without being listed.
+        XCTAssertEqual(
+            MicrophoneSelection.choose(from: [builtin], pinnedUID: MicrophoneSelection.privateDeviceUIDPrefix + "x"),
+            .refused(MicrophoneSelection.aggregateMessage)
+        )
+        // A hidden aggregate Core Audio resolves by UID is refused, not "not connected".
+        let hidden = device("hidden", T.aggregate, channels: 0)
+        XCTAssertEqual(
+            MicrophoneSelection.choose(from: [builtin], pinnedUID: "hidden", pinnedLookup: .found(hidden)),
+            .refused(MicrophoneSelection.aggregateMessage)
+        )
+        XCTAssertEqual(
+            inputDeviceReport([builtin], pinnedUID: "hidden", pinnedLookup: .found(hidden))["message"] as? String,
+            MicrophoneSelection.aggregateMessage
+        )
+        // A hidden device that is not an aggregate stays "not connected", as before.
+        let choice = try chosen([builtin], pinned: "hidden")
+        XCTAssertEqual(choice.device.uid, "builtin")
+        guard case .use(let resolvedChoice) = MicrophoneSelection.choose(
+            from: [builtin], pinnedUID: "hidden", pinnedLookup: .found(device("hidden", T.usb))
+        ) else { return XCTFail("No microphone chosen") }
+        XCTAssertEqual(resolvedChoice.pinnedNote, "The selected microphone is not connected.")
+        // The open device keeps its transport: the same UID under another transport is another device.
+        XCTAssertFalse(MicrophoneSelection.stillAcceptable(choice, now: device("builtin", T.usb)))
+    }
+
+    func testDevicesReportMakesTheSameDecisionAsRecord() throws {
+        // `devices` reports exactly what `MicrophoneSelection.choose` (used by `record` when it
+        // starts and reopens) decides, for every kind of state.
+        let cases: [([AudioInputCandidate], String?)] = [
+            ([device("usb", T.usb, isDefault: true), device("builtin", T.builtIn)], nil),
+            ([device("usb", T.usb, isDefault: true, format: .unsettled), device("builtin", T.builtIn)], nil),
+            ([device("usb", T.usb, format: .unsettled), device("builtin", T.builtIn, isDefault: true)], "usb"),
+            ([device("phone", T.continuityCaptureWireless, isDefault: true), device("builtin", T.builtIn, format: .unsettled)], nil),
+            ([device("agg", T.aggregate, channels: 0), device("builtin", T.builtIn, isDefault: true)], "agg"),
+            ([device("phone", T.continuityCaptureWireless, isDefault: true)], nil),
+        ]
+        for (index, (devices, pinned)) in cases.enumerated() {
+            let report = inputDeviceReport(devices, pinnedUID: pinned)
+            switch MicrophoneSelection.choose(from: devices, pinnedUID: pinned) {
+            case .use(let choice):
+                XCTAssertEqual((report["mic"] as? [String: Any])?["uid"] as? String, choice.device.uid, "case \(index)")
+                XCTAssertNotEqual(choice.device.format, .unsettled, "case \(index)")
+            case .unavailable(let message), .refused(let message):
+                XCTAssertTrue(report["mic"] is NSNull, "case \(index)")
+                XCTAssertEqual(report["message"] as? String, message, "case \(index)")
+            }
+        }
+    }
+
     func testUnsupportedFormatIsPassedOver() throws {
         // A default input whose stream format the ring cannot take: the next candidate.
         var choice = try chosen([
@@ -186,10 +276,14 @@ final class MicrophoneSelectionTests: XCTestCase {
         XCTAssertTrue(choice.pinnedNote?.contains("format") ?? false)
         XCTAssertTrue(choice.needsWarning)
         XCTAssertFalse(MicrophoneSelection.isUsable(device("usb", T.usb, format: .unsupported)))
-        // A device still settling is not passed over: opening it is retried instead.
-        choice = try chosen([device("usb", T.usb, isDefault: true, format: .unsettled), device("builtin", T.builtIn)])
-        XCTAssertEqual(choice.device.uid, "usb")
-        XCTAssertEqual(choice.reason, .systemDefault)
+        // A device still settling is not passed over for another microphone, but it cannot be
+        // opened now either: no microphone (a reopen retries; `record` cannot start).
+        XCTAssertEqual(
+            MicrophoneSelection.choose(from: [
+                device("usb", T.usb, isDefault: true, format: .unsettled), device("builtin", T.builtIn),
+            ]),
+            .unavailable(MicrophoneSelection.unsettledMessage("Input usb"))
+        )
         // The format is read without opening anything, from the stream formats.
         XCTAssertEqual(HALInputLayout.candidateFormat(.unsupported), .unsupported)
         XCTAssertEqual(HALInputLayout.candidateFormat(.unavailable), .unsettled)
@@ -268,8 +362,11 @@ final class MicrophoneSelectionTests: XCTestCase {
         XCTAssertEqual(choice.device.uid, "builtin")
         XCTAssertTrue(choice.pinnedNote?.contains("Continuity") ?? false)
 
-        choice = try chosen([own, builtin], pinned: own.uid)
-        XCTAssertEqual(choice.device.uid, "builtin")
+        // The recorder's own private aggregate is an aggregate: pinning it is refused too.
+        XCTAssertEqual(
+            MicrophoneSelection.choose(from: [own, builtin], pinnedUID: own.uid),
+            .refused(MicrophoneSelection.aggregateMessage)
+        )
 
         // The recorder's own aggregate is not used even as the default.
         let ownDefault = device(own.uid, T.aggregate, channels: 2, isDefault: true)
@@ -419,7 +516,7 @@ final class MicrophoneSelectionTests: XCTestCase {
     func testUnavailableMicrophoneIsRetriedWhileReopening() throws {
         let tick: (Double) -> UInt64 = AVAudioTime.hostTime(forSeconds:)
         var reopen = CaptureReopen(now: tick(100))
-        func none() throws { throw CaptureFormatUnavailable(track: .mic, detail: MicrophoneSelection.unavailableMessage) }
+        func none() throws -> UInt64 { throw CaptureFormatUnavailable(track: .mic, detail: MicrophoneSelection.unavailableMessage) }
         XCTAssertEqual(try reopen.poll(at: tick(100), open: none), .stalled)
         XCTAssertThrowsError(try reopen.poll(at: tick(105), open: none)) {
             XCTAssertEqual($0.localizedDescription, MicrophoneSelection.unavailableMessage)
@@ -441,12 +538,12 @@ final class MicrophoneSelectionTests: XCTestCase {
 
     func testReopenedCaptureStoppingBeforeAudioKeepsTheFirstDeadline() throws {
         let tick: (Double) -> UInt64 = AVAudioTime.hostTime(forSeconds:)
-        func opens() throws {}
+        var time = 100.0
+        func opens() throws -> UInt64 { tick(time) }
         // The device opens each time, but its IO stops abnormally before the first batch,
         // again and again: the reopen gives up at the deadline of the first change.
         var reopen = CaptureReopen(now: tick(100))
         XCTAssertEqual(reopen.deadline, tick(105))
-        var time = 100.0
         while time < 105 {
             XCTAssertEqual(try reopen.poll(at: tick(time), open: opens), .reopened, "\(time)")
             XCTAssertFalse(reopen.expiredBeforeAudio(at: tick(time)))
@@ -461,8 +558,9 @@ final class MicrophoneSelectionTests: XCTestCase {
 
     func testReopenedCaptureWithoutAudioExpires() throws {
         let tick: (Double) -> UInt64 = AVAudioTime.hostTime(forSeconds:)
-        func opens() throws {}
-        func none() throws { throw CaptureFormatUnavailable(track: .mic) }
+        var time = 100.0
+        func opens() throws -> UInt64 { tick(time) }
+        func none() throws -> UInt64 { throw CaptureFormatUnavailable(track: .mic) }
         // Opened at once, then silent: no batch by the deadline ends the reopen.
         var reopen = CaptureReopen(now: tick(100))
         XCTAssertEqual(try reopen.poll(at: tick(100), open: opens), .reopened)
@@ -473,12 +571,14 @@ final class MicrophoneSelectionTests: XCTestCase {
         reopen = CaptureReopen(now: tick(100))
         XCTAssertEqual(try reopen.poll(at: tick(100), open: none), .stalled)
         XCTAssertFalse(reopen.expiredBeforeAudio(at: tick(104.8)))  // not open yet
+        time = 104.8
         XCTAssertEqual(try reopen.poll(at: tick(104.8), open: opens), .reopened)
         XCTAssertFalse(reopen.expiredBeforeAudio(at: tick(105.5)))
         XCTAssertTrue(reopen.expiredBeforeAudio(at: tick(105.8)))
 
         // A failure that may clear, then an open that fails at the deadline: the last reason.
         reopen = CaptureReopen(now: tick(100))
+        time = 100
         XCTAssertEqual(try reopen.poll(at: tick(100), open: opens), .reopened)
         reopen.stoppedBeforeAudio(at: tick(101))
         XCTAssertEqual(try reopen.poll(at: tick(101), open: none), .waiting)

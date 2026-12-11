@@ -30,12 +30,19 @@ MikaPropertyListener *mika_add_property_listener(
     return listener;
 }
 
+// Frees the handle (and releases its block) only when Core Audio removed the listener.
+// On failure the handle stays valid: Core Audio may still hold and call the block, and the
+// caller may keep the handle (and disable what the block calls) instead of freeing it.
 OSStatus mika_remove_property_listener(MikaPropertyListener *listener, dispatch_queue_t queue) {
     AudioObjectPropertyListenerBlock block =
-        (__bridge_transfer AudioObjectPropertyListenerBlock)listener->callback;
+        (__bridge AudioObjectPropertyListenerBlock)listener->callback;
     OSStatus status = AudioObjectRemovePropertyListenerBlock(
         listener->object, &listener->address, queue, block
     );
+    if (status != noErr) {
+        return status;
+    }
+    CFRelease(listener->callback);
     free(listener);
     return status;
 }

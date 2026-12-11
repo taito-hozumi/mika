@@ -139,6 +139,8 @@ final class AudioInbox: @unchecked Sendable {
     }
 
     var formatChanged: Bool { mika_ring_changed(ring) }
+    /// Whether a batch waits to be read (consumer side only).
+    var hasPending: Bool { mika_ring_peek(ring) != nil }
     var droppedFrames: UInt64 { mika_ring_dropped(ring) }
 
     func markFormatChanged() { mika_ring_mark_changed(ring) }
@@ -162,16 +164,38 @@ final class AudioInbox: @unchecked Sendable {
 }
 
 protocol DeviceCapture: AnyObject {
-    func start() throws -> AudioInbox
-    func stop()
+    /// `checkDeadline` is the caller's deadline check; a capture runs it at the entry of each
+    /// attempt it makes, and it throws once the deadline has passed.
+    func start(checkDeadline: () throws -> Void) throws -> AudioInbox
+    /// Stops IO and releases the device. Throws `CaptureReleaseFailed` when Core Audio did not
+    /// confirm it: the capture's ring is then kept, and the input must not be reopened.
+    func stop() throws
+    /// When IO started (`mach_continuous_time`, right after `AudioDeviceStart` succeeded),
+    /// once `start` has returned.
+    var startedAt: UInt64 { get }
+}
+
+extension DeviceCapture {
+    func start() throws -> AudioInbox {
+        try start(checkDeadline: {})
+    }
 }
 
 /// A capture that may become available again shortly (the recorder retries it for up to
 /// five seconds while reopening): no usable sample rate or channel count yet, or, for the
 /// microphone, no usable device while the device list settles.
 struct CaptureFormatUnavailable: LocalizedError {
+    enum Kind {
+        /// No usable sample rate, channel count or device yet.
+        case format
+        /// Core Audio could not list the devices: the only such failure also retried when
+        /// recording starts (see `TrackSession.start`).
+        case deviceList
+    }
+
     let track: Track
     var detail: String? = nil
+    var kind = Kind.format
 
     var errorDescription: String? {
         detail ?? "The \(track.rawValue) input reports no usable sample rate or channel count."
@@ -183,11 +207,17 @@ final class SystemCapture: DeviceCapture {
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var ioProc: AudioDeviceIOProcID?
     private var running = false
+    private(set) var startedAt: UInt64 = 0
 
     private let queue = DispatchQueue(label: "mika.system-capture.properties")
-    private var listeners: [OpaquePointer] = []
+    private let listeners: ListenerSet
 
-    func start() throws -> AudioInbox {
+    init(listenerAPI: PropertyListenerAPI = .coreAudio) {
+        listeners = ListenerSet(api: listenerAPI, queue: queue)
+    }
+
+    func start(checkDeadline: () throws -> Void) throws -> AudioInbox {
+        try checkDeadline()
         var pid = getpid()
         var ownProcess = AudioObjectID(kAudioObjectUnknown)
         var address = Self.address(kAudioHardwarePropertyTranslatePIDToProcessObject)
@@ -258,14 +288,14 @@ final class SystemCapture: DeviceCapture {
         )
         try requireSuccess(AudioDeviceStart(device, ioProc), "Start system audio recording")
         running = true
+        startedAt = mach_continuous_time()
         return inbox
     }
 
+    // The IOProc block holds its inbox, so Core Audio keeps the ring alive for as long as it
+    // keeps the block: a failed stop is only reported, as in protocol v1.
     func stop() {
-        for listener in listeners {
-            reportCleanup(mika_remove_property_listener(listener, queue), "remove Core Audio property listener")
-        }
-        listeners.removeAll()
+        listeners.removeAll { reportCleanup($0, "remove Core Audio property listener") }
         if running {
             reportCleanup(AudioDeviceStop(device, ioProc), "stop aggregate IO")
             running = false
@@ -317,20 +347,16 @@ final class SystemCapture: DeviceCapture {
         }
     }
 
-    private func observe(
-        _ object: AudioObjectID, _ property: AudioObjectPropertyAddress, inbox: AudioInbox
-    ) throws {
-        var property = property
-        guard AudioObjectHasProperty(object, &property) else { return }
-        var status: OSStatus = noErr
-        let listener = mika_add_property_listener(object, &property, queue, { _, _ in
-            inbox.markFormatChanged()
-        }, &status)
-        try requireSuccess(status, "Observe Core Audio property")
-        guard let listener else {
+    /// Through a `ListenerSet`, as for the microphone: once stopped, a listener Core Audio did
+    /// not remove calls nothing and no longer holds the inbox.
+    func observe(_ object: AudioObjectID, _ property: AudioObjectPropertyAddress, inbox: AudioInbox) throws {
+        switch listeners.add(object, property, { inbox.markFormatChanged() }) {
+        case .added, .notSupported:
+            return
+        case .failed(let status):
+            try requireSuccess(status, "Observe Core Audio property")
             throw RecorderError("Core Audio returned no property listener.")
         }
-        listeners.append(listener)
     }
 
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {

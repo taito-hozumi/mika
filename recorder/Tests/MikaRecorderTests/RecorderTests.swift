@@ -262,9 +262,10 @@ final class RecorderTests: XCTestCase {
         let tick: (Double) -> UInt64 = AVAudioTime.hostTime(forSeconds:)
         var reopen = CaptureReopen(now: tick(100))
         var attempts = 0
-        func start() throws {
+        func start() throws -> UInt64 {
             attempts += 1
             if attempts < 3 { throw CaptureFormatUnavailable(track: .mic) }
+            return tick(100.22)
         }
         XCTAssertEqual(try reopen.poll(at: tick(100), open: start), .stalled)
         XCTAssertEqual(try reopen.poll(at: tick(100.05), open: start), .waiting)
@@ -278,10 +279,10 @@ final class RecorderTests: XCTestCase {
     func testCaptureReopenFailsAtDeadlineOrOnPermanentError() throws {
         let tick: (Double) -> UInt64 = AVAudioTime.hostTime(forSeconds:)
         var reopen = CaptureReopen(now: tick(100))
-        func unavailable() throws { throw CaptureFormatUnavailable(track: .system) }
+        func unavailable() throws -> UInt64 { throw CaptureFormatUnavailable(track: .system) }
         XCTAssertEqual(try reopen.poll(at: tick(100), open: unavailable), .stalled)
         XCTAssertEqual(try reopen.poll(at: tick(104.99), open: unavailable), .waiting)
-        XCTAssertThrowsError(try reopen.poll(at: tick(105)) { XCTFail("Reopened after the deadline") }) {
+        XCTAssertThrowsError(try reopen.poll(at: tick(105)) { XCTFail("Reopened after the deadline"); return 0 }) {
             XCTAssertEqual(($0 as? CaptureFormatUnavailable)?.track, .system)
         }
 

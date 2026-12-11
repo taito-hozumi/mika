@@ -68,5 +68,6 @@ MikaPropertyListener *_Nullable mika_add_property_listener(
     dispatch_queue_t _Nonnull queue, AudioObjectPropertyListenerBlock _Nonnull callback,
     OSStatus *_Nonnull status
 );
+// On success the handle is freed. On failure it stays valid (Core Audio may still call its block).
 OSStatus mika_remove_property_listener(MikaPropertyListener *_Nonnull listener, dispatch_queue_t _Nonnull queue);
 #endif
