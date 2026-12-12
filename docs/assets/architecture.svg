@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="298" viewBox="0 0 1200 298" font-family="Arial, Helvetica, sans-serif">
+<defs>
+  <linearGradient id="bg" x2="1" y2="0.45"><stop stop-color="#10192d"/><stop offset="1" stop-color="#112f3a"/></linearGradient>
+  <linearGradient id="wave"><stop stop-color="#65f3ce"/><stop offset="1" stop-color="#99adff"/></linearGradient>
+</defs>
+<rect width="100%" height="100%" fill="url(#bg)"/>
+<title>From local audio and AI logs to searchable memory</title>
+<text x="105" y="77" font-size="32" fill="#69efd0" font-weight="700" text-anchor="start" letter-spacing="0">Capture</text>
+<text x="40" y="148" font-size="26" fill="#f6fbff" font-weight="700" text-anchor="start" letter-spacing="0">Mic + system audio</text>
+<text x="40" y="196" font-size="24" fill="#c0d1e4" font-weight="400" text-anchor="start" letter-spacing="0">Core Audio Tap</text>
+<text x="40" y="244" font-size="26" fill="#f6fbff" font-weight="400" text-anchor="start" letter-spacing="0">+ AI logs (opt-in)</text>
+<text x="495" y="77" font-size="32" fill="#a8bdff" font-weight="700" text-anchor="start" letter-spacing="0">Process locally</text>
+<text x="430" y="148" font-size="26" fill="#f6fbff" font-weight="700" text-anchor="start" letter-spacing="0">Silero VAD → MLX ASR</text>
+<text x="430" y="196" font-size="24" fill="#c0d1e4" font-weight="400" text-anchor="start" letter-spacing="0">ONNX search (optional)</text>
+<text x="430" y="244" font-size="26" fill="#f6fbff" font-weight="400" text-anchor="start" letter-spacing="0">No PyTorch</text>
+<text x="900" y="77" font-size="32" fill="#69efd0" font-weight="700" text-anchor="start" letter-spacing="0">Store &amp; query</text>
+<text x="835" y="148" font-size="26" fill="#f6fbff" font-weight="700" text-anchor="start" letter-spacing="0">SQLite + mmap</text>
+<text x="835" y="196" font-size="24" fill="#c0d1e4" font-weight="400" text-anchor="start" letter-spacing="0">stdio MCP</text>
+<text x="835" y="244" font-size="26" fill="#f6fbff" font-weight="400" text-anchor="start" letter-spacing="0">Claude Code / Codex</text>
+<path d="M42 61.5v9.0 M50 53.5v25.0 M58 46.5v39.0 M66 57.5v17.0 M74 51.0v30.0 M82 60.0v12.0" stroke="#69efd0" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M437 49h34v34h-34z M448 60h12v12h-12z M447 42v7m14-7v7m-14 34v7m14-7v7M430 59h7m-7 14h7m34-14h7m-7 14h7" stroke="#a8bdff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M838 54a20 8 0 1 0 40 0a20 8 0 1 0 -40 0v24a20 8 0 0 0 40 0V54M838 66a20 8 0 0 0 40 0" stroke="#69efd0" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M376 38v80m0 64v78" stroke="#395164" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M359 150h34m-12-12 12 12-12 12" stroke="#69efd0" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M780 38v80m0 64v78" stroke="#395164" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M763 150h34m-12-12 12 12-12 12" stroke="#69efd0" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
