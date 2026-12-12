@@ -129,9 +129,9 @@ enum AudioTransport {
 ///   could be anything, a Continuity microphone included.
 /// - A device whose input streams use a format the recorder cannot take as it is (see
 ///   `StreamFormat.isSupported`) is never opened.
-/// - Bluetooth, display and AirPlay devices are used only as the default input or when
-///   pinned, never as an automatic fallback: opening a Bluetooth headset microphone
-///   degrades its playback.
+/// - Bluetooth microphones require a pin even when set as the default input. Opening
+///   a headset microphone can degrade playback and interfere with device switching.
+/// - Display and AirPlay devices are used only as the default input or when pinned.
 /// - Virtual devices are used only when pinned: where their audio comes from cannot be
 ///   checked, so being the system default is not enough.
 /// - The recorder's own private aggregate device (UID prefix `privateDeviceUIDPrefix`) is
@@ -152,8 +152,8 @@ enum MicrophoneSelection {
 
     static let unavailableMessage = """
         No usable microphone is available. Continuity microphones from an iPhone or iPad \
-        are never used. Connect a built-in or wired microphone, or choose another input \
-        in System Settings > Sound.
+        are never used. Connect a built-in or wired microphone, or select a Bluetooth \
+        microphone explicitly with --mic-device <UID>.
         """
 
     static let aggregateMessage = """
@@ -276,7 +276,9 @@ enum MicrophoneSelection {
             return transport == nil
                 ? "its transport type could not be read"
                 : "its transport type \(AudioTransport.code(transport ?? 0)) is not known"
-        case .bluetooth, .displayOrAirPlay:
+        case .bluetooth:
+            if use != .pinned { return "Bluetooth microphones require an explicit selection with --mic-device" }
+        case .displayOrAirPlay:
             if use == .fallback { return "it is never chosen automatically" }
         case .virtual:
             if use != .pinned { return "it is a virtual device, used only when selected with --mic-device" }

@@ -29,7 +29,7 @@ Target: Apple Silicon, macOS 14.2 or later (`platforms: [.macOS("14.2")]`).
   `input_channels` is `null` for a device whose input channels Core Audio could not
   read at that moment (it is still listed).
   `transport` is the four-character Core Audio transport type (`bltn` built-in,
-  `usb `, `blue` Bluetooth, `ccwl`/`ccwd` Continuity Camera, `grup`/`fgrp`
+  `usb `, `blue`/`blea` Bluetooth, `ccwl`/`ccwd` Continuity Camera, `grup`/`fgrp`
   aggregate, `virt` virtual, and so on; a value that is not printable shows as hex,
   and `null` means Core Audio did not report it). `usable` is false for devices
   the helper never opens, even when pinned; such a device also has
@@ -78,8 +78,8 @@ the `mic` track starts or reopens, it chooses:
 2. Otherwise the system default input, if it qualifies as a default. It does not
    when it is a Continuity Camera microphone (transport `ccwl`, `ccwd` or `ccap`):
    macOS can move the default input to a nearby iPhone or iPad when headphones
-   disconnect or switch to another device. Nor does it when it is an aggregate
-   device, or any other device that does not qualify below.
+   disconnect or switch to another device. Bluetooth microphones, aggregate devices
+   and other inputs excluded below also skip to step 3.
 3. Otherwise the built-in microphone, then a wired one (USB, Thunderbolt,
    FireWire, PCI, AVB), in Core Audio's device order.
 
@@ -119,9 +119,14 @@ What qualifies:
   starting fails with an `error` (and `devices` reports no microphone), while a
   reopen retries it within its five seconds. The same holds for a device whose
   input channels Core Audio could not read: that is not the same as having none.
-- Bluetooth, HDMI, DisplayPort and AirPlay devices are used only as the default
-  input or when pinned, never as a fallback: opening a Bluetooth headset's
-  microphone degrades its playback.
+- Bluetooth microphones (`blue` and `blea`) require `--mic-device <UID>`.
+  Opening a headset microphone can degrade playback and disrupt device switching.
+  Even for a Bluetooth default, automatic selection tries built-in then wired.
+  A successful fallback emits `mic_fallback` and `devices` reports
+  `unusable_default` with the same explanation. With no fallback, microphone
+  recording fails and `devices` reports `mic: null`.
+- HDMI, DisplayPort and AirPlay devices are used only as the default input or
+  when pinned, never as a fallback.
 - A virtual device (`virt`) is used only when pinned with `--mic-device`. Where
   its audio comes from cannot be checked, so being the system default is not
   enough: it is used only when the user names it explicitly.

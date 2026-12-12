@@ -82,10 +82,55 @@ final class MicrophoneSelectionTests: XCTestCase {
         }
     }
 
-    func testBluetoothDefaultIsUsedButNeverAFallback() throws {
+    func testBluetoothDefaultFallsBackToBuiltInThenWired() throws {
+        let builtin = device("builtin", T.builtIn)
+        let usb = device("usb", T.usb)
+        for transport in [T.bluetooth, T.bluetoothLE] {
+            let headset = device("headset", transport, isDefault: true)
+            for (devices, expected) in [([headset, usb, builtin], builtin), ([headset, usb], usb)] {
+                let choice = try chosen(devices)
+                XCTAssertEqual(choice.device, expected)
+                XCTAssertEqual(choice.reasonCode, "unusable_default")
+                XCTAssertTrue(choice.summary.contains("Bluetooth"))
+                XCTAssertTrue(choice.summary.contains("--mic-device"))
+                var notice = MicrophoneNotice()
+                notice.opened(choice)
+                XCTAssertEqual(notice.take(), choice.summary)
+
+                let report = inputDeviceReport(devices, pinnedUID: nil)
+                let mic = try XCTUnwrap(report["mic"] as? [String: Any])
+                XCTAssertEqual(mic["uid"] as? String, expected.uid)
+                XCTAssertEqual(mic["reason"] as? String, choice.reasonCode)
+                XCTAssertEqual(mic["message"] as? String, choice.summary)
+            }
+            XCTAssertEqual(try chosen([headset, usb], pinned: "missing").device, usb)
+        }
+    }
+
+    func testBluetoothRequiresMatchingPin() throws {
+        for transport in [T.bluetooth, T.bluetoothLE] {
+            let headset = device("headset", transport, isDefault: true)
+            XCTAssertNil(MicrophoneSelection.fallbackRank(headset))
+            XCTAssertEqual(MicrophoneSelection.choose(from: [headset]), .unavailable(MicrophoneSelection.unavailableMessage))
+            let report = inputDeviceReport([headset], pinnedUID: nil)
+            XCTAssertTrue(report["mic"] is NSNull)
+            XCTAssertTrue(try XCTUnwrap(report["message"] as? String).contains("--mic-device"))
+            let inputs = try XCTUnwrap(report["inputs"] as? [[String: Any]])
+            XCTAssertEqual(inputs.first?["usable"] as? Bool, true)
+
+            let choice = try chosen([headset], pinned: headset.uid)
+            XCTAssertEqual(choice.reason, .pinned)
+            XCTAssertFalse(choice.needsWarning)
+            XCTAssertTrue(MicrophoneSelection.stillAcceptable(choice, now: headset))
+            let pinned = inputDeviceReport([headset], pinnedUID: headset.uid)
+            let mic = try XCTUnwrap(pinned["mic"] as? [String: Any])
+            XCTAssertEqual(mic["uid"] as? String, headset.uid)
+            XCTAssertEqual(mic["reason"] as? String, "pinned")
+        }
+    }
+
+    func testContinuityDefaultNeverFallsBackToBluetooth() throws {
         let headset = device("headset", T.bluetooth)
-        XCTAssertEqual(try chosen([device("builtin", T.builtIn), device("headset", T.bluetooth, isDefault: true)]).device.uid, "headset")
-        XCTAssertEqual(try chosen([device("builtin", T.builtIn), device("le", T.bluetoothLE, isDefault: true)]).device.uid, "le")
         let phone = device("phone", T.continuityCaptureWireless, isDefault: true)
         XCTAssertEqual(try chosen([phone, headset, device("builtin", T.builtIn)]).device.uid, "builtin")
         XCTAssertEqual(
@@ -394,8 +439,8 @@ final class MicrophoneSelectionTests: XCTestCase {
         for now in [airpods, phone, device("usb", T.usb, isDefault: true)] {
             XCTAssertTrue(stillOpen(builtinDefault, [device("builtin", T.builtIn), device("usb", T.usb), now]), now.uid)
         }
-        // Recording from AirPods chosen as the default: the default moving elsewhere keeps them open.
-        let headset = try chosen([airpods, device("builtin", T.builtIn)])
+        // Recording from pinned AirPods: the default moving elsewhere keeps them open.
+        let headset = try chosen([airpods, device("builtin", T.builtIn)], pinned: airpods.uid)
         XCTAssertEqual(headset.device.uid, "airpods")
         XCTAssertTrue(stillOpen(headset, [device("airpods", T.bluetooth), device("builtin", T.builtIn, isDefault: true)]))
         XCTAssertTrue(stillOpen(headset, [device("airpods", T.bluetooth), phone]))

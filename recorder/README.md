@@ -24,8 +24,8 @@ Each capture ring is preallocated: 256 slots for callback metadata, and one
 sample buffer of four seconds of input shared by all waiting batches, so its
 memory follows the buffered duration rather than the slot count. A single batch
 may hold at least 8,192 frames or half a second at the input sample rate,
-whichever is larger; system audio also allows the IOProc buffer lengths
-reported by the device.
+whichever is larger. Both microphone and system capture also allow for the
+fixed and variable IOProc buffer sizes reported by the device.
 
 `--rotate-seconds` accepts 1–86400 seconds and defaults to 60. A device
 configuration change (`device_changed`), dropped frames (`overrun`), or
@@ -42,13 +42,17 @@ the left and right channels.
 
 ## Microphone selection
 
-The helper opens the microphone through Core Audio on the device it chooses and
-never follows the system default input blindly. It uses the device pinned with
-`--mic-device <UID>` while it is connected, otherwise the default input, except
-a Continuity Camera microphone from an iPhone or iPad: when macOS moves the
-default input there (for example when AirPods switch to another device), the
-helper records from the built-in microphone, or else a wired one, and emits a
-`mic_fallback` warning. Continuity microphones are never opened, nor are devices
+The helper uses the microphone pinned with `--mic-device <UID>` while it is
+connected and eligible. Otherwise it tries the system default input. If the
+default is a Bluetooth microphone (`blue` or `blea`), a Continuity Camera
+microphone, or another ineligible input, the helper tries the built-in
+microphone first, then a wired one such as USB. It emits a `mic_fallback`
+warning explaining the switch. If neither is available, recording with a
+microphone fails.
+
+To use a Bluetooth headset such as AirPods, pass its UID with `--mic-device`.
+Opening its microphone can reduce playback quality and disrupt automatic
+switching between devices. Continuity microphones are never opened, nor are devices
 of unknown transport or with an input format the helper cannot take as it is.
 
 Aggregate devices are never opened as the microphone, because they can include a
@@ -57,8 +61,7 @@ helper falls back as above; pinning one with `--mic-device` is an error, even
 when it has no input channels, is hidden or is the helper's own. Pin the physical device
 instead.
 
-Bluetooth headsets are used only as the default input or when pinned. Virtual
-devices are used only when pinned: where their audio comes from cannot be
+Virtual devices are used only when pinned: where their audio comes from cannot be
 checked, so the helper uses one only when you name it explicitly.
 
 While recording, the helper does not follow changes of the default input: the
