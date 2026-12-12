@@ -1,0 +1,290 @@
+import Foundation
+import Testing
+
+@testable import MikaMenuCore
+
+private let idle = """
+  {"schema_version":1,"setup":"ready","config_dir":"/tmp/demo","transcribe":true,
+   "active_sessions":0,"recording":{"state":"idle","is_recording":false,"source":null,"session_id":null,"ready_at":null},
+   "pending_chunks":0,"processing_chunks":0,"failed_chunks":0,
+   "recent_segments":[{"id":1,"recording_id":1,"absolute_start":12.5,"text":"合成"}],
+   "devices":{"inputs":[{"uid":"a","name":"Mic","transport":"bltn","input_channels":1,"default":true,"usable":true}],
+   "mic":{"uid":"a","name":"Mic","transport":"bltn","reason":"default","message":"Mic"},"message":null},
+   "warnings":[],"future":true}
+  """
+private let external =
+  idle
+  .replacingOccurrences(of: "\"active_sessions\":0", with: "\"active_sessions\":1")
+  .replacingOccurrences(
+    of: "\"idle\",\"is_recording\":false,\"source\":null,\"session_id\":null,\"ready_at\":null",
+    with:
+      "\"recording\",\"is_recording\":true,\"source\":\"both\",\"session_id\":2,\"ready_at\":4.5")
+private let started = """
+  {"v":1,"event":"starting","session_id":1,"source":"mic"}
+  {"v":1,"event":"ready","session_id":1,"source":"mic","ready_at":12}
+
+  """
+private let ended = "{\"v\":1,\"event\":\"capture_ended\",\"session_id\":1}\n"
+private let fallback =
+  "{\"v\":1,\"event\":\"warning\",\"code\":\"mic_fallback\",\"track\":\"mic\",\"message\":\"別の入力\"}\n"
+
+@MainActor private final class Fake: Runner {
+  var time: Double = 0
+  var reply = idle
+  var calls: [[String]] = []
+  var commands: [[String]] { calls.filter { $0.first == "record" } }
+  var emit: Receive?
+  var input: Pipe?
+  var exit: CheckedContinuation<Output, Never>?
+  var delay = false
+  var blocked: CheckedContinuation<Void, Never>?
+  lazy var model = MenuModel(
+    configuration: .init(executable: "/tmp/fake"), runner: self,
+    now: { [unowned self] in self.time })
+
+  func run(_ config: Configuration, _ args: [String], input: Pipe?, receive: Receive?) async throws
+    -> Output
+  {
+    calls.append(args)
+    if args.first == "record" {
+      self.input = input
+      emit = receive
+      return await withCheckedContinuation { exit = $0 }
+    }
+    let body = Data(reply.utf8)
+    if delay { await withCheckedContinuation { blocked = $0 } }
+    return Output(code: 0, stdout: body)
+  }
+
+  func open() async throws {
+    model.panel(true)
+    try await wait { self.model.status != nil }
+  }
+  func finish(_ code: Int32 = 0) async throws {
+    exit?.resume(returning: Output(code: code))
+    exit = nil
+    try await wait { self.model.phase == .idle }
+  }
+}
+
+@MainActor private func wait(_ predicate: () -> Bool) async throws {
+  let deadline = ContinuousClock.now + .seconds(3)
+  while !predicate() {
+    guard ContinuousClock.now < deadline else { throw ProtocolError.timeout }
+    try await Task.sleep(for: .milliseconds(2))
+  }
+}
+
+@Suite @MainActor struct MenuTests {
+  @Test func schemaAndSplitLines() throws {
+    #expect(try Status.parse(Data(idle.utf8)).devices?.inputs.first?.uid == "a")
+    for bad in [
+      idle.replacingOccurrences(of: "\"schema_version\":1", with: "\"schema_version\":2"),
+      idle.replacingOccurrences(of: "\"source\":null,", with: ""),
+      idle.replacingOccurrences(of: "\"pending_chunks\":0", with: "\"pending_chunks\":-1"),
+      idle.replacingOccurrences(of: "\"idle\"", with: "\"other\""),
+      idle.replacingOccurrences(of: "\"is_recording\":false", with: "\"is_recording\":true"),
+    ] {
+      #expect(throws: (any Error).self) { try Status.parse(Data(bad.utf8)) }
+    }
+    var lines = Lines()
+    var events: [Event] = []
+    for byte in (started + fallback).utf8 {
+      events += try lines.append(Data([byte])).map(Event.parse)
+    }
+    #expect(lines.complete && events.last?.message == "別の入力" && events.count == 3)
+    #expect(try lines.append(Data(started.utf8)).count == 2)
+  }
+
+  @Test func doubleClickWarningsQuitAndOldChild() async throws {
+    let f = Fake()
+    try await f.open()
+    let m = f.model
+    m.start()
+    m.start()
+    try await wait { f.exit != nil }
+    #expect(f.commands == [["record", "--managed", "--source", "mic"]])
+    let old = try #require(f.emit)
+    old(Data(started.utf8))
+    f.time = 8
+    m.tick()
+    old(Data((started.components(separatedBy: "\n")[1] + "\n" + fallback).utf8))
+    #expect(m.phase == .recording && m.warning == "別の入力" && m.elapsed == 8)
+    f.reply = external
+    m.refresh()
+    try await wait { m.status?.activeSessions == 1 }
+    #expect(m.source == .mic && m.canStop)
+    f.reply = "{"
+    m.refresh()
+    try await wait { m.status == nil }
+    #expect(m.canStop)
+    m.requestQuit()
+    m.stop()
+    #expect(!m.canQuit && m.phase == .stopping)
+    #expect(f.input?.fileHandleForReading.availableData.isEmpty == true)
+    old(Data(ended.utf8))
+    f.time += 40
+    m.tick()
+    #expect(m.phase == .saving && !m.canQuit && m.elapsed == 8)
+    try await f.finish(3)
+    old(Data(started.utf8))
+    #expect(m.canQuit && m.phase == .idle && m.message?.contains("文字起こし") == true)
+  }
+
+  @Test func externalBlocksStartAndStalePreflightIsDiscarded() async throws {
+    let f = Fake()
+    try await f.open()
+    f.reply = external
+    f.model.start()
+    try await wait { f.model.phase == .idle }
+    #expect(!f.model.canStart && !f.model.canStop && f.commands.isEmpty)
+    f.reply = idle
+    f.model.refresh()
+    try await wait { f.model.canStart }
+    f.delay = true
+    f.model.start()
+    try await wait { f.blocked != nil }
+    f.model.stop()
+    f.delay = false
+    f.blocked?.resume()
+    f.model.panel(false)
+    #expect(f.model.status?.recentSegments.isEmpty == true)
+    f.model.panel(true)
+    try await wait { f.model.status?.recentSegments.count == 1 }
+    #expect(f.commands.isEmpty)
+  }
+
+  @Test func invitationRechecksAndNeverUsesMeetingMode() async throws {
+    let f = Fake()
+    try await f.open()
+    let m = f.model
+    m.panel(false)
+    m.selected = .both
+    f.time = 3600
+    m.tick()
+    #expect(!m.invited)
+    m.duckEnabled = true
+    f.time += 59 * 60
+    m.tick()
+    #expect(!m.invited)
+    f.time += 60
+    m.tick()
+    try await wait { m.invited }
+    #expect(f.commands.isEmpty)
+    m.later()
+    #expect(!m.invited)
+    f.time += 3600
+    m.tick()
+    try await wait { m.invited }
+    m.start(duck: true)
+    try await wait { f.exit != nil }
+    #expect(f.commands == [["record", "--managed", "--source", "mic"]])
+    #expect(m.selected == .both && m.source == .mic && !m.invited)
+    m.sleep()
+    #expect(m.phase == .stopping)
+    try await f.finish()
+    m.wake()
+    #expect(!m.invited && f.commands.count == 1)
+  }
+
+  @Test func duckConflictAndWake() async throws {
+    let f = Fake()
+    try await f.open()
+    let m = f.model
+    m.panel(false)
+    m.duckEnabled = true
+    m.sleep()
+    f.time = 5000
+    m.wake()
+    try await wait { f.calls.count == 2 }
+    #expect(!m.invited)
+    f.time += 3600
+    m.tick()
+    try await wait { m.invited }
+    f.reply = external
+    m.start(duck: true)
+    try await wait { m.phase == .idle }
+    #expect(!m.invited && f.commands.isEmpty)
+  }
+
+  @Test func preferredFallbackStopsAndFailureClearsPreview() async throws {
+    let f = Fake()
+    try await f.open()
+    f.model.preference = "a"
+    f.model.start()
+    try await wait { f.exit != nil }
+    #expect(f.commands[0].suffix(2) == ["--mic-device", "a"])
+    f.emit?(Data((started + fallback).utf8))
+    #expect(f.model.phase == .stopping && f.model.warning != nil)
+    f.reply = "not a status"
+    try await f.finish(1)
+    try await wait { f.model.status == nil }
+    #expect(!f.model.canStart)
+  }
+
+  @Test func workerIsExplicitAndSingle() async throws {
+    let f = Fake()
+    f.reply = idle.replacingOccurrences(of: "\"pending_chunks\":0", with: "\"pending_chunks\":1")
+    try await f.open()
+    f.model.duckEnabled = true
+    f.time = 5000
+    f.model.tick()
+    #expect(!f.model.invited && f.calls.allSatisfy { $0.first == "status" })
+    f.model.processQueue()
+    f.model.processQueue()
+    try await wait { !f.model.working }
+    #expect(f.calls.filter { $0.first == "worker" } == [["worker", "--once"]])
+  }
+
+  @Test func panelPrivacyAndBackgroundPolling() async throws {
+    let f = Fake()
+    f.reply = idle.replacingOccurrences(of: "\"pending_chunks\":0", with: "\"pending_chunks\":1")
+    try await f.open()
+    #expect(f.calls == [["status", "--json", "--recent", "5", "--devices"]])
+    f.time = 3
+    f.model.tick()
+    try await wait { f.calls.count == 2 }
+    #expect(f.calls.last == ["status", "--json", "--recent", "5"])
+    f.model.panel(false)
+    #expect(f.model.status?.recentSegments.isEmpty == true)
+    f.time += 14
+    f.model.tick()
+    #expect(f.calls.count == 2)
+    f.time += 1
+    f.model.tick()
+    try await wait { f.calls.count == 3 }
+    #expect(f.calls.last == ["status", "--json", "--recent", "0"])
+    #expect(f.model.status?.recentSegments.isEmpty == true)
+  }
+
+  @Test func meetingAndCancellationBeforeReady() async throws {
+    let f = Fake()
+    try await f.open()
+    f.model.selected = .both
+    f.model.start()
+    try await wait { f.exit != nil }
+    #expect(f.commands == [["record", "--managed", "--source", "both"]])
+    f.emit?(
+      Data(started.replacingOccurrences(of: "mic", with: "both").prefix(while: { $0 != "\n" }).utf8)
+    )
+    f.emit?(Data([10]))
+    f.model.stop()
+    try await f.finish()
+    #expect(f.model.message == nil && f.model.canQuit)
+  }
+
+  @Test func drainsLargeStderrWhileWaitingForEOF() async throws {
+    let runner = ProcessRunner()
+    let pipe = Pipe()
+    let script =
+      "dd if=/dev/zero bs=65536 count=40 >&2 2>/dev/null; echo ready; cat >/dev/null; echo done"
+    var data = Data()
+    let result = try await runner.run(.init(executable: "/bin/sh"), ["-c", script], input: pipe) {
+      block in
+      data.append(block)
+      if data.count == 6 { try? pipe.fileHandleForWriting.close() }
+    }
+    #expect(result.code == 0 && result.stderr.count >= 1_048_576)
+    #expect(String(decoding: data, as: UTF8.self) == "ready\ndone\n")
+  }
+}

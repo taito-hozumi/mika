@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import sys
@@ -741,3 +742,120 @@ def test_doctor_reports_unusable_paths(
         )
     assert cli.main(["doctor"]) == 1
     assert message in capsys.readouterr().out
+
+
+def snapshot(capsys, *args):
+    assert cli.main(["status", "--json", *args]) == 0
+    output = capsys.readouterr()
+    assert output.out.count("\n") == 1 and not output.err
+    return json.loads(output.out)
+
+
+def test_json_missing_and_empty(capsys, tmp_path):
+    missing = snapshot(capsys)
+    assert missing["setup"] == "missing" and missing["schema_version"] == 1
+    assert missing["recording"]["state"] == "unknown"
+    assert missing["devices"] is None and not missing["recent_segments"]
+    assert not list(tmp_path.iterdir())
+    with db.open_db(load_config().db_path):
+        pass
+    ready = snapshot(capsys)
+    assert ready["setup"] == "ready" and ready["recording"]["is_recording"] is False
+    assert not ready["warnings"] and ready["transcribe"]
+    assert ready["config_dir"] == str(load_config().config_path.parent)
+
+
+def test_json_snapshot_order_counts_and_no_recovery(capsys):
+    config = load_config()
+    with db.open_db(config.db_path) as conn, conn:
+        session = db.create_session(conn, 12)
+        recording = db.add_recording(conn, session, "mic.wav", 12, 30, "mic")
+        for i, state in enumerate(("pending", "processing", "failed")):
+            chunk = db.add_chunk(conn, recording, i, i + 1)
+            conn.execute("UPDATE chunks SET state=? WHERE id=?", (state, chunk))
+        for index in range(7):
+            db.add_segment(conn, chunk, 2, 3, f"合成\nhello {index}")
+    result = snapshot(capsys)
+    assert result["active_sessions"] == 1
+    assert result["recording"]["state"] == "unknown"
+    assert result["warnings"][0]["code"] == "session_unverified"
+    assert result["pending_chunks"] == result["processing_chunks"] == result["failed_chunks"] == 1
+    assert result["recent_segments"] == [
+        dict(id=i + 1, recording_id=recording, absolute_start=14, text=f"合成\nhello {i}")
+        for i in range(6, 1, -1)
+    ]
+    assert result == snapshot(capsys, "--recent", "5")
+    hidden = snapshot(capsys, "--recent", "0")
+    assert hidden["recent_segments"] == [] and "hello" not in str(hidden)
+    assert hidden["active_sessions"] == 1 and not (config.data_dir / "run").exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        "status --devices",
+        "status --recent 0",
+        "status --json --recent 6",
+        "status --json --recent -1",
+        "status --json --mic-device X",
+        "record --source system --mic-device X",
+    ],
+)
+def test_invalid_menu_flags(args, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(args.split())
+    assert exc.value.code == 2 and not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failure", ["config", "version", "corrupt", "infinite"])
+def test_json_errors_are_not_partial(failure, capsys):
+    config = load_config()
+    with db.open_db(config.db_path) as conn, conn:
+        if failure == "version":
+            conn.execute("PRAGMA user_version=1000")
+        if failure == "infinite":
+            session = db.create_session(conn, 12)
+            recording = db.add_recording(conn, session, "mic.wav", 12, 30, "mic")
+            chunk = db.add_chunk(conn, recording, 0, 1)
+            db.add_segment(conn, chunk, 0, 1, "synthetic-secret")
+            conn.execute("UPDATE segments SET absolute_start=?", (float("inf"),))
+    if failure == "corrupt":
+        config.db_path.write_bytes(b"corrupt")
+    if failure == "config":
+        config.config_path.parent.mkdir()
+        config.config_path.write_text("[")
+    assert cli.main(["status", "--json"]) == 1
+    output = capsys.readouterr()
+    assert not output.out and output.err and "synthetic-secret" not in output.err
+
+
+@pytest.mark.parametrize("reply", ["devices", "timeout", "old", "bad", "none"])
+def test_devices_json_only(capsys, monkeypatch, tmp_path, reply):
+    path = tmp_path / "fake"
+    path.touch(mode=0o700)
+    monkeypatch.setenv("MIKA_RECORDER", str(path))
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert kwargs["timeout"] == 2
+        if reply == "timeout":
+            raise cli.subprocess.TimeoutExpired(command, 2)
+        if reply == "old":
+            raise cli.subprocess.CalledProcessError(1, command)
+        mic = dict(uid="a b", name="Test", transport="bltn", reason="default", message="OK")
+        event = dict(event="devices", inputs=[], mic=mic if reply == "devices" else None)
+        data = b"{" if reply == "bad" else json.dumps(event).encode()
+        return cli.subprocess.CompletedProcess(command, 0, stdout=data)
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    assert snapshot(capsys)["devices"] is None and not calls
+    result = snapshot(capsys, "--devices", "--mic-device", "a b")
+    assert calls == [[str(path), "devices", "--mic-device", "a b"]]
+    if reply == "devices":
+        assert result["devices"]["mic"]["uid"] == "a b"
+        assert not result["warnings"]
+    elif reply == "none":
+        assert result["warnings"][0]["code"] == "no_mic"
+    else:
+        assert result["devices"] is None and result["warnings"][0]["code"] == "devices_unavailable"

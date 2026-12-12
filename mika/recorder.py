@@ -14,6 +14,7 @@ directory whose lock file names that session and whose lock they took themselves
 """
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -21,6 +22,7 @@ import platform
 import queue
 import re
 import secrets
+import select
 import shutil
 import signal
 import sqlite3
@@ -30,6 +32,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeVar
@@ -192,6 +195,59 @@ class RecordOptions:
     transcribe: bool = True
     duration: float | None = None
     synthetic: str | None = None
+    managed: bool = False
+    mic_device: str | None = None
+
+
+def _device_valid(device: dict, *, candidate: bool) -> bool:
+    if not isinstance(device, dict) or not all(
+        isinstance(device.get(key), str) and device[key] for key in ("uid", "name")
+    ):
+        return False
+    if not isinstance(device["transport"], str | None):
+        return False
+    if candidate:
+        return all(isinstance(device[key], str) for key in ("reason", "message"))
+    channels = device["input_channels"]
+    return (
+        (channels is None or (type(channels) is int and channels > 0))
+        and isinstance(device["default"], bool)
+        and isinstance(device["usable"], bool)
+        and isinstance(device.get("unusable_reason"), str | None)
+    )
+
+
+def probe_devices(helper: Path, uid: str | None) -> dict | None:
+    """Ask this exact helper to select the input. Older builds cannot answer."""
+    command = [str(helper), "devices"]
+    if uid is not None:
+        command += ["--mic-device", uid]
+    try:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=2,
+        )
+        data = json.loads(result.stdout.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("event") != "devices":
+            return None
+        inputs, mic = data["inputs"], data["mic"]
+        if not isinstance(inputs, list) or not all(
+            _device_valid(d, candidate=False) for d in inputs
+        ):
+            return None
+        if mic is not None and not _device_valid(mic, candidate=True):
+            return None
+        if not isinstance(data.get("message"), str | None):
+            return None
+        devices = dict(inputs=inputs, mic=mic, message=data.get("message"))
+        json.dumps(devices, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return devices
+    except (OSError, ValueError, KeyError, RecursionError, subprocess.SubprocessError):
+        return None
 
 
 def helper_command(helper: Path, out_dir: Path, options: RecordOptions) -> list[str]:
@@ -205,6 +261,8 @@ def helper_command(helper: Path, out_dir: Path, options: RecordOptions) -> list[
         "--rotate-seconds",
         str(options.rotate_seconds),
     ]
+    if options.mic_device is not None:
+        command += ["--mic-device", options.mic_device]
     if options.synthetic:
         command += ["--synthetic", options.synthetic]
     if options.duration is not None:
@@ -515,8 +573,8 @@ class _Session:
                 return False
         return True
 
-    def handle(self, line: str) -> str | None:
-        """Handle one JSON line from the helper; return its event name if it is valid."""
+    def handle(self, line: str) -> dict | None:
+        """Handle one JSON line from the helper; return the event if it is valid."""
         try:
             event = json.loads(line)
         except ValueError:
@@ -551,7 +609,7 @@ class _Session:
         else:
             _warn(f"recorder: ignoring unknown event {kind!r}")
             return None
-        return kind
+        return event
 
     def _segment(self, event: dict) -> None:
         track, name, started_at = event.get("track"), event.get("path"), event.get("started_at")
@@ -1066,6 +1124,153 @@ def _recovered_end(config: Config, session_id: int, started_at: float) -> float:
     return started_at if end is None else max(started_at, end)
 
 
+# Only this advisory record is inspected by status. It never probes audio or worker locks.
+_LIVE_SIZE = 8192
+
+
+@contextmanager
+def _run_dir(config: Config, *, create: bool):
+    root = _data_root(config)
+    if create:
+        try:
+            (root / "run").mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+    with open_directory(root, ("run",)) as directory:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError("run/ is not private")
+        yield directory
+
+
+def _warning(event: dict) -> dict:
+    # Do not persist raw diagnostics, which may contain paths and device names.
+    code = event.get("code")
+    if not isinstance(code, str) or not re.fullmatch("[a-z][a-z0-9_]{0,63}", code):
+        code = "recorder_warning"
+    track = event.get("track")
+    messages = {
+        "mic_fallback": "The recorder switched to another microphone.",
+        "silent": "The recording may be silent.",
+    }
+    return dict(
+        code=code,
+        track=track if track in ("mic", "system") else None,
+        message=messages.get(code, "Recorder warning: " + code),
+    )
+
+
+class _Live:
+    """One writer, one inode, held only for the capture and registration lifetime."""
+
+    def __init__(self, session: _Session, source: Source, stack: ExitStack):
+        directory = stack.enter_context(_run_dir(session.config, create=True))
+        name = f"{session.session_id}.state"
+        self.fd = _create_locked(name, directory)
+        stack.callback(os.close, self.fd)
+
+        def remove():
+            try:
+                if _same_file(self.fd, name, directory):
+                    os.unlink(name, dir_fd=directory)
+            except OSError:
+                _warn("could not remove recording state")
+
+        stack.callback(remove)
+        self.generation = 0
+        self.data = dict(
+            store_id=session.expect[0],
+            session_id=session.session_id,
+            started_at=session.started_at,
+            source=source,
+            state="starting",
+            ready_at=None,
+            warnings=[],
+        )
+        self.write()
+
+    def write(self):
+        self.generation += 1
+        generation = self.generation.to_bytes(8)
+        body = json.dumps(self.data, allow_nan=False).encode().ljust(_LIVE_SIZE - 48)
+        record = generation + body + hashlib.sha256(body).digest() + generation
+        if len(record) != _LIVE_SIZE or os.pwrite(self.fd, record, 0) != len(record):
+            raise OSError("incomplete recording state")
+
+
+def _read_locked(directory: int, name: str) -> dict | None:
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_size != _LIVE_SIZE
+        ):
+            return None
+        record = os.pread(fd, _LIVE_SIZE, 0)
+        body = record[8:-40]
+        if (
+            len(record) != _LIVE_SIZE
+            or record[:8] != record[-8:]
+            or hashlib.sha256(body).digest() != record[-40:-8]
+            or record != os.pread(fd, _LIVE_SIZE, 0)
+            or not _same_file(fd, name, directory)
+        ):
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return json.loads(body)
+        return None  # Crash remnant, no writer.
+    finally:
+        os.close(fd)
+
+
+def read_live(config: Config, store: str | None, session_id: int, started_at: float) -> dict | None:
+    try:
+        with _run_dir(config, create=False) as directory:
+            data = _read_locked(directory, f"{session_id}.state")
+        if not store or not isinstance(data, dict):
+            return None
+        if (data["store_id"], data["session_id"], data["started_at"]) != (
+            store,
+            session_id,
+            started_at,
+        ):
+            return None
+        state, ready, source = data["state"], data["ready_at"], data["source"]
+        if state not in ("starting", "recording", "stopping") or source not in (
+            "mic",
+            "both",
+            "system",
+        ):
+            return None
+        if ready is not None and (type(ready) not in (int, float) or not math.isfinite(ready)):
+            return None
+        if (state == "recording" and ready is None) or (state == "starting" and ready is not None):
+            return None
+        warnings = data["warnings"]
+        if (
+            not isinstance(warnings, list)
+            or len(warnings) > 8
+            or not all(isinstance(w, dict) and _warning(w) == w for w in warnings)
+        ):
+            return None
+        return dict(
+            state=state,
+            source=source,
+            session_id=session_id,
+            ready_at=ready,
+            is_recording=True if state == "recording" else None,
+            warnings=warnings,
+        )
+    except (OSError, KeyError, ValueError, OverflowError, RecursionError):
+        return None
+
+
 class _Control:
     """Stop requests from signals, and the helper process they apply to.
 
@@ -1086,6 +1291,82 @@ class _Control:
         self.killer: threading.Timer | None = None
         self.transcriber: _Transcriber | None = None
         self.session: _Session | None = None
+        self.publication = ExitStack()
+        self.live: _Live | None = None
+        self.events = None
+
+    @contextmanager
+    def watch_parent(self, managed: bool):
+        if not managed:
+            yield
+            return
+        self.events = sys.stdout
+        fd = sys.stdin.fileno()
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+
+        def disconnected(timeout):
+            try:
+                return bool(poll.poll(timeout)) and not os.read(fd, 4096)
+            except OSError:
+                return True
+
+        def watch():
+            while not self.recording_over.is_set() and not self.stop_requested.is_set():
+                if disconnected(100):
+                    if not self.recording_over.is_set() and not self.stop_requested.is_set():
+                        os.kill(os.getpid(), signal.SIGINT)
+                    break
+
+        # Keep all normal progress (including the worker thread) off the event stream.
+        with redirect_stdout(sys.stderr):
+            if disconnected(0):
+                self.request_stop()
+            watcher = threading.Thread(target=watch, name="mika-parent")
+            watcher.start()
+            try:
+                yield
+            finally:
+                self.recording_over.set()
+                watcher.join()  # never signal after handle_signals restores the old handlers
+
+    def emit(self, event: str, **fields):
+        if self.events is not None:
+            try:
+                line = json.dumps(dict(v=1, event=event, **fields)) + "\n"
+                os.write(self.events.fileno(), line.encode())
+            except (OSError, ValueError):
+                # The owner may have died. stdin EOF still drives normal finalization.
+                pass
+
+    def publish(self, state: str | None = None, *, ready_at=None, warning=None):
+        if not self.live:
+            return
+        data = self.live.data
+        if state and state == data["state"]:
+            return
+        if state:
+            data["state"] = state
+        if ready_at is not None:
+            data["ready_at"] = ready_at
+        if warning:
+            others = [
+                w
+                for w in data["warnings"]
+                if (w["code"], w["track"]) != (warning["code"], warning["track"])
+            ]
+            data["warnings"] = others[-7:] + [warning]
+        try:
+            self.live.write()
+            if warning:
+                self.emit("warning", **warning)
+        except (OSError, ValueError):
+            _warn("could not update recording state")
+            self.live = None
+            self.publication.close()
+            if self.events is not None:
+                self.session.failed = True
+                self.request_stop()
 
     def request_stop(self) -> None:
         """Stop the recording: fix the registration budget, then stop the helper."""
@@ -1204,7 +1485,7 @@ def record(
         _warn(f"{problem}.")
         return EXIT_RECORDING_PROBLEM
     control = _Control()
-    with handle_signals(control.on_signal):
+    with handle_signals(control.on_signal), control.watch_parent(options.managed):
         mkdir_private(config.audio_dir)
         try:
             recover_sessions(config)
@@ -1231,6 +1512,14 @@ def record(
         transcriber: _Transcriber | None = None
         completed = False
         try:
+            try:
+                control.live = _Live(session, options.source, control.publication)
+            except (OSError, ValueError):
+                control.publication.close()
+                _warn("could not publish recording state in private run/ directory")
+                if options.managed:
+                    return EXIT_RECORDING_PROBLEM
+            control.emit("starting", session_id=session_id, source=options.source)
             # Checked now, so setup problems show before recording; the thread starts with
             # the recording (on the helper's ready event), so a recording that never starts
             # does not start on the queue either.
@@ -1241,7 +1530,9 @@ def record(
         finally:
             # A session whose recording never started holds nothing unless the helper still
             # finalized a file: remove it again.
-            discarded = _close_session(session, lock, discard_unused=not control.started)
+            control.publish("stopping")
+            with control.publication:
+                discarded = _close_session(session, lock, discard_unused=not control.started)
             if discarded and control.stop_requested.is_set():
                 _info("Stopped before the recording started.")
             if not completed and transcriber is not None and transcriber.thread.is_alive():
@@ -1378,12 +1669,56 @@ def _run_helper(
             target=_pump, args=(process, lines), name="mika-recorder-stdout", daemon=True
         )
         reader.start()
-        while (line := _next_line(lines)) is not None:
-            if line.strip() and session.handle(line) == "ready":
+        expected = ["mic", "system"] if options.source == "both" else [options.source]
+        while True:
+            if control.stop_requested.is_set():
+                control.publish("stopping")
+            try:
+                line = lines.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            event = session.handle(line) if line.strip() else None
+            if not event:
+                continue
+            kind = event["event"]
+            if kind == "ready" and not control.ready:
+                tracks = event.get("tracks")
+                matches = isinstance(tracks, list) and sorted(map(str, tracks)) == expected
+                if not matches:
+                    _warn("recorder tracks did not match the requested source")
+                    if options.managed:
+                        session.helper_error = True
+                        control.request_stop()
+                    else:
+                        control.publication.close()
+                        control.live = None
                 control.on_ready(transcriber)
+                if control.started and matches and not (session.stopped or session.helper_error):
+                    ready_at = time.time()
+                    control.publish("recording", ready_at=ready_at)
+                    control.emit(
+                        "ready",
+                        session_id=session.session_id,
+                        source=options.source,
+                        ready_at=ready_at,
+                    )
+            elif kind == "warning":
+                warning = _warning(event)
+                control.publish(warning=warning)
+                if options.managed and options.mic_device and warning["code"] == "mic_fallback":
+                    control.request_stop()
+            elif kind in ("error", "stopped"):
+                control.publish("stopping")
+                if options.managed and kind == "error":
+                    control.request_stop()
             if session.mismatch is not None and not control.stop_requested.is_set():
                 # The database is not this session's any more (already said): stop recording.
                 control.request_stop()
+        control.publish("stopping")
+        if options.managed and not session.stopped and process.poll() is None:
+            control.request_stop()
         returncode = process.wait()
         if returncode != 0:
             session.helper_error = True
@@ -1393,6 +1728,9 @@ def _run_helper(
             _warn("the recorder ended without reporting that it stopped")
     finally:
         control.shutdown()
+        if options.managed:
+            control.recording_over.set()
+        control.emit("capture_ended", session_id=session.session_id)
 
 
 def _pump(process: subprocess.Popen[str], lines: "queue.Queue[str | None]") -> None:
@@ -1402,14 +1740,6 @@ def _pump(process: subprocess.Popen[str], lines: "queue.Queue[str | None]") -> N
             lines.put(line)
     finally:
         lines.put(None)
-
-
-def _next_line(lines: "queue.Queue[str | None]") -> str | None:
-    while True:
-        try:
-            return lines.get(timeout=0.2)
-        except queue.Empty:
-            continue
 
 
 def _wait_for_transcription(config: Config, transcriber: _Transcriber) -> bool:
