@@ -164,6 +164,8 @@ final class AudioInbox: @unchecked Sendable {
 }
 
 protocol DeviceCapture: AnyObject {
+    /// Initial startup only. Resolve the input without starting IO on any track.
+    func prepareForStart() throws
     /// `checkDeadline` is the caller's deadline check; a capture runs it at the entry of each
     /// attempt it makes, and it throws once the deadline has passed.
     func start(checkDeadline: () throws -> Void) throws -> AudioInbox
@@ -176,6 +178,8 @@ protocol DeviceCapture: AnyObject {
 }
 
 extension DeviceCapture {
+    func prepareForStart() throws {}
+
     func start() throws -> AudioInbox {
         try start(checkDeadline: {})
     }
@@ -188,8 +192,8 @@ struct CaptureFormatUnavailable: LocalizedError {
     enum Kind {
         /// No usable sample rate, channel count or device yet.
         case format
-        /// Core Audio could not list the devices: the only such failure also retried when
-        /// recording starts (see `TrackSession.start`).
+        /// Core Audio could not list devices or resolve an unlisted pin. Only this
+        /// failure is retried during preparation (`TrackSession.prepareForStart`).
         case deviceList
     }
 

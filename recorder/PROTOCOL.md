@@ -99,12 +99,13 @@ What qualifies:
   exception that falls back silently. The helper resolves the pinned UID directly
   through Core Audio, so a hidden aggregate is refused too rather than reported as
   not connected, and it refuses a UID with its own private prefix before looking
-  it up or listing any device, in `record` and in `devices`. When the pinned UID is
-  not in the device list and Core Audio cannot look it up either (the lookup fails,
-  as opposed to answering that no device has it), the pinned device is unavailable
-  for now rather than not connected: `devices` reports `mic` as `null` with the
-  reason, and `record` retries it like a device list it cannot read, without
-  opening another microphone. Pin the physical device it is built from.
+  it up or listing any device, in `record` and in `devices`. Only an explicit
+  answer that no device has the UID counts as disconnected. If the UID is missing
+  from the visible list and the lookup fails, including when a device is found
+  but its transport cannot be read, `devices` reports `mic` as `null` with the
+  reason. `record` retries this lookup like an unreadable list, without opening
+  a substitute. A resolved hidden device with a known, non-aggregate transport
+  stays out of selection and the fallback message says it is not visible.
 - A device whose transport type is unknown, or could not be read, is never
   opened: it could be anything, a Continuity microphone included.
 - A device whose input streams are not all linear PCM, 32-bit float, packed, in
@@ -127,43 +128,35 @@ What qualifies:
 - The helper's own private aggregate device (for system audio) is never opened
   as a microphone.
 
-The helper checks the chosen device again, as Core Audio reports it at that
-moment, right before it starts IO. When no device qualifies, starting fails with
-an `error`; while reopening, the helper retries for up to five seconds as for an
-unusable format. A device that leaves or changes between being listed and being
-opened (Core Audio reports a bad device, object or stream, a device that is not
-running, or an unsupported format) is retried the same way, and the microphone
-chosen again. When Core Audio cannot list the devices at that moment, opening is
-retried the same way; the failure is never taken for an empty list. This is also
-the only failure retried when recording starts: before `ready`, the helper tries
-again about every 100 ms for up to five seconds while the device list cannot be
-read, and fails with an `error` after that. The five seconds are checked before
-every attempt, right after each wait, so no attempt starts after them. Any other
-failure to start the microphone (an unsettled format included) is an `error` at
-once, as before. Before any audio IO starts, the helper chooses the microphone
-without opening it: its device-list retries, refusals and selection happen, and
-fail, first. Then IO starts in the same order as before, system audio first and
-the microphone right after it, choosing again just before opening (with the same
-checks and retries as above). So with `--source both` no system audio waits unread
-while the microphone is chosen, and a system audio start that takes long (a
-permission dialog, say) never leaves microphone audio piling up unread. If the
-microphone still has to retry after system audio started (its device list cannot be
-read again), the helper keeps taking system audio out of its buffer meanwhile and
-holds it in memory without writing anything; once `ready` is out, that audio is
-written first, in order. `ready` and the events after it come in the same order as
-before.
+### Starting capture
 
-Right before it starts IO, and again right after, the helper compares the device's
-input streams (their IDs and formats), sample rate and channel count with those it
-sized the capture buffer for, and checks that the device is still the one chosen
-(the same UID and transport type) and can be opened now by the same test the
-selection uses: it qualifies, its input channels are readable and more than zero,
-and its stream formats are settled and supported. The open microphone's own change
-notifications apply that test too. When anything differs, or Core Audio cannot
-confirm it right after the start, that capture, with anything it
-already captured, is discarded before any of its audio is read, and the microphone
-is chosen and opened again (at most three times in a row; then it counts as a format that is not
-settled yet).
+After microphone authorization, the helper chooses the microphone and reads its
+input layout before starting any audio IO. Only an unreadable device list
+(including the failed UID lookup above) is retried, about every 100 ms for up to
+five seconds. The helper checks the deadline before each attempt, including
+immediately after each wait. Other failures, including an unsettled format,
+end startup immediately.
+
+With `--source both`, system audio starts first. The microphone stays closed
+through any system audio permission prompt. The helper then uses the device ID
+and layout it prepared, without repeating selection or waiting for a device list.
+Immediately before and after starting microphone IO, it checks the device
+directly. Its UID, transport, input channel count, sample rate, stream IDs and
+formats must still match, and the device must still qualify for the chosen use.
+
+Only after all requested inputs start and pass their checks does the helper emit
+`ready`, followed by any `mic_fallback` warning and the normal recording loop.
+If a check fails, the helper discards the unverified microphone capture, stops
+the inputs and finalizes available system audio before reporting `error`.
+It emits no `ready` for a failed start.
+
+### Reopening during recording
+
+A reopen selects the microphone again and performs the same checks around IO.
+If the layout changes during opening or the post-start check fails, the helper
+discards that capture and its audio and can build up to three captures per
+attempt. An unavailable device, unreadable list, unsettled format or device
+change during opening can be retried within the reopen deadline.
 
 The five seconds of a reopen run from when the helper sees the change that
 started it (after reading the audio already captured, and before it stops the old

@@ -33,6 +33,13 @@ enum PinnedLookup: Equatable {
     case absent
     /// The lookup itself failed, or found a device it could not read: says nothing either way.
     case failed
+
+    /// A successful UID translation returned an object. An unreadable or replaced object
+    /// cannot establish absence, or rule out a hidden aggregate.
+    static func resolved(uid: String, candidate: AudioInputCandidate?) -> Self {
+        guard let candidate, candidate.uid == uid, candidate.transport != nil else { return .failed }
+        return .found(candidate)
+    }
 }
 
 /// Transport type IDs from `AudioHardwareBase.h`, as plain four-character codes.
@@ -363,12 +370,18 @@ enum MicrophoneSelection {
                     return .use(Choice(device: pinned, reason: .pinned, pinnedNote: nil))
                 }
                 pinnedNote = "The selected microphone \"\(pinned.name)\" is never used because \(why)."
-            } else if pinnedLookup == .failed {
-                // Neither listed nor answered for: it may be a hidden aggregate, or simply
-                // there. Not "not connected": no other microphone is opened in its place.
-                return .unavailable(pinnedLookupFailedMessage)
             } else {
-                pinnedNote = "The selected microphone is not connected."
+                switch pinnedLookup {
+                case .absent:
+                    pinnedNote = "The selected microphone is not connected."
+                case .failed:
+                    return .unavailable(pinnedLookupFailedMessage)
+                case .found(let resolved):
+                    guard resolved.uid == pinnedUID, AudioTransport.kind(resolved.transport) != .unknown else {
+                        return .unavailable(pinnedLookupFailedMessage)
+                    }
+                    pinnedNote = "The selected microphone is not in the list of visible inputs."
+                }
             }
         }
         let current = devices.first(where: \.isDefault)

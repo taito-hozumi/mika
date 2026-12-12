@@ -218,13 +218,13 @@ final class MicrophoneSelectionTests: XCTestCase {
             inputDeviceReport([builtin], pinnedUID: "hidden", pinnedLookup: .found(hidden))["message"] as? String,
             MicrophoneSelection.aggregateMessage
         )
-        // A hidden device that is not an aggregate stays "not connected", as before.
+        // Only an absent UID is disconnected. A resolved hidden input stays out of selection.
         let choice = try chosen([builtin], pinned: "hidden")
         XCTAssertEqual(choice.device.uid, "builtin")
         guard case .use(let resolvedChoice) = MicrophoneSelection.choose(
             from: [builtin], pinnedUID: "hidden", pinnedLookup: .found(device("hidden", T.usb))
         ) else { return XCTFail("No microphone chosen") }
-        XCTAssertEqual(resolvedChoice.pinnedNote, "The selected microphone is not connected.")
+        XCTAssertEqual(resolvedChoice.pinnedNote, "The selected microphone is not in the list of visible inputs.")
         // The open device keeps its transport: the same UID under another transport is another device.
         XCTAssertFalse(MicrophoneSelection.stillAcceptable(choice, now: device("builtin", T.usb)))
     }

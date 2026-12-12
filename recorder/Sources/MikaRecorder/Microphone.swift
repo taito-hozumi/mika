@@ -296,9 +296,9 @@ enum InputDevices {
                 UInt32(MemoryLayout<CFString>.size), qualifierPointer, &size, &id
             )
         }
-        guard status == noErr else { return .failed }
+        guard status == noErr, size == MemoryLayout<AudioObjectID>.size else { return .failed }
         guard id != kAudioObjectUnknown else { return .absent }
-        return candidate(id, defaultInput: nil).map(PinnedLookup.found) ?? .failed
+        return PinnedLookup.resolved(uid: uid, candidate: candidate(id, defaultInput: nil))
     }
 
     /// Alive devices with a UID, input channels or not, hidden ones included so callers can
@@ -590,8 +590,7 @@ final class ListenerTarget: @unchecked Sendable {
 /// `MicrophoneSelection.stillAcceptable`), and neither does a device list Core Audio could
 /// not read for a moment (the device itself is asked instead).
 final class MicrophoneCapture: DeviceCapture {
-    /// How many generations `start` builds when the device's layout changes between creating
-    /// the ring and starting IO, before it gives up as for a format that is not settled.
+    /// Maximum generations per reopen attempt when the layout changes during startup.
     static let startAttempts = 3
 
     private let pinnedUID: String?
@@ -633,19 +632,43 @@ final class MicrophoneCapture: DeviceCapture {
         )
     }
 
-    /// `checkDeadline` is the caller's one deadline check (`CaptureReopen.checkDeadline`): it
-    /// runs at the entry of every generation, so a generation dropped after the deadline is
-    /// never followed by another.
+    private struct Prepared {
+        let device: AudioObjectID
+        let choice: MicrophoneSelection.Choice
+        let layout: HALInputLayout
+
+        func accepts(_ candidate: AudioInputCandidate?) -> Bool {
+            candidate?.inputChannels == layout.channels && MicrophoneSelection.stillAcceptable(choice, now: candidate)
+        }
+    }
+
+    /// Only initial startup spans the system audio permission prompt. Keep the exact
+    /// selection and layout across it, without installing listeners or opening IO.
+    private var prepared: Prepared?
+
+    func prepareForStart() throws {
+        if let releaseFailure { throw releaseFailure }
+        prepared = try prepare()
+    }
+
     func start(checkDeadline: () throws -> Void) throws -> AudioInbox {
         if let releaseFailure { throw releaseFailure }
-        // The recorder's own private UIDs are refused before Core Audio is asked anything.
-        if let message = MicrophoneSelection.refusalBeforeLookup(pinnedUID: pinnedUID) {
-            throw RecorderError(message)
-        }
         do {
+            if let prepared {
+                self.prepared = nil
+                try checkDeadline()
+                guard let inbox = try open(prepared) else {
+                    throw CaptureFormatUnavailable(
+                        track: .mic, detail: "The selected microphone changed during startup."
+                    )
+                }
+                return inbox
+            }
+            // Only a reopen can choose again and build another generation. Each attempt
+            // shares the original deadline, including generations dropped just after IO.
             for _ in 0..<Self.startAttempts {
                 try checkDeadline()
-                if let inbox = try open() { return inbox }
+                if let inbox = try open(prepare()) { return inbox }
             }
             throw CaptureFormatUnavailable(
                 track: .mic, detail: "The microphone kept changing its input format while opening."
@@ -653,8 +676,6 @@ final class MicrophoneCapture: DeviceCapture {
         } catch let failure as CaptureReleaseFailed {
             throw failure
         } catch {
-            // A generation that failed to open is released here. One that cannot be released
-            // ends the recording rather than being retried.
             try release()
             throw error
         }
@@ -664,14 +685,7 @@ final class MicrophoneCapture: DeviceCapture {
         try release()
     }
 
-    /// Opens one capture generation. Returns nil, with the generation released, when the
-    /// device's layout changed between sizing the ring and starting IO, or right after:
-    /// `start` then builds a new one, and nothing captured in the old ring is ever read.
-    /// Chooses the microphone without opening anything: the recorder's own UIDs refused first,
-    /// then the device list (a list that cannot be read throws `.deviceList`), then `choose`.
-    /// The recorder runs it before system audio IO starts, so its retries and its errors come
-    /// first; `start` makes the same choice again right before opening.
-    func select() throws -> (device: AudioObjectID, choice: MicrophoneSelection.Choice) {
+    private func select() throws -> (device: AudioObjectID, choice: MicrophoneSelection.Choice) {
         if let message = MicrophoneSelection.refusalBeforeLookup(pinnedUID: pinnedUID) {
             throw RecorderError(message)
         }
@@ -700,18 +714,12 @@ final class MicrophoneCapture: DeviceCapture {
         }
     }
 
-    private func open() throws -> AudioInbox? {
-        let (selectedDevice, choice) = try select()
-        device = selectedDevice
-
-        // The selection already passed over devices whose format the ring cannot take, and
-        // reported a device not settled yet as unavailable. One that changed since it was
-        // listed is retried and chosen again.
-        let layout: HALInputLayout
+    private func prepare() throws -> Prepared {
+        let (device, choice) = try select()
         switch hal.layout(device) {
-        case .usable(let usable):
-            layout = usable
-        case .unavailable:
+        case .usable(let usable) where usable.channels == choice.device.inputChannels:
+            return Prepared(device: device, choice: choice, layout: usable)
+        case .usable, .unavailable:
             throw CaptureFormatUnavailable(track: .mic, detail: MicrophoneSelection.unsettledMessage(choice.device.name))
         case .unsupported:
             throw CaptureFormatUnavailable(
@@ -719,7 +727,14 @@ final class MicrophoneCapture: DeviceCapture {
                 detail: "The microphone \"\(choice.device.name)\" changed to a format the recorder cannot take."
             )
         }
+    }
 
+    /// Open exactly one generation. A layout change or a failed post-start check drops
+    /// the entire generation, including any batches that reached its ring.
+    private func open(_ prepared: Prepared) throws -> AudioInbox? {
+        device = prepared.device
+        let choice = prepared.choice
+        let layout = prepared.layout
         let inbox = try AudioInbox(
             track: .mic, rate: layout.sampleRate, channels: layout.channels,
             deviceBufferFrames: hal.ioBufferFrames(device)
@@ -757,31 +772,23 @@ final class MicrophoneCapture: DeviceCapture {
         guard let ioProc else { throw RecorderError("Core Audio returned no microphone IOProc.") }
         hal.disableOutputStreams(device, ioProc)
 
-        // Right before IO: the device, as Core Audio reports it now, must still be the one
-        // chosen and qualify, and its streams (their IDs and formats), sample rate and
-        // channels must be those the ring was sized for. A layout that changed meanwhile
-        // drops this generation and builds a new one.
-        guard MicrophoneSelection.stillAcceptable(choice, now: hal.candidate(device)) else {
+        // Revalidate the selected ID directly, even when the default or the list changed.
+        guard prepared.accepts(hal.candidate(device)) else {
             throw CaptureFormatUnavailable(
-                track: .mic,
-                detail: "The microphone \"\(choice.device.name)\" changed while opening and no longer qualifies."
+                track: .mic, detail: "The selected microphone changed while opening and no longer qualifies."
             )
         }
-        guard layout.isCurrent(hal.layout(device)) else {
+        guard layout.isCurrent(hal.layout(device)), !inbox.formatChanged else {
             try release()
             return nil
         }
         try requireSuccess(hal.start(device, ioProc), "Start microphone recording")
         running = true
         startedAt = hal.now()
-        // Checked again now that IO runs: a change between the checks above and the start
-        // would deliver the first batches in another format than the ring's, or from another
-        // device. Unless the layout is the ring's and the device is still the one chosen (its
-        // UID and transport) and qualifies, as far as Core Audio can confirm right now, the
-        // generation, with whatever it captured, is dropped before the recorder ever reads
-        // its ring, and the microphone is chosen again.
+        // IO itself may have changed the device. Do not expose an unverified ring.
         guard layout.isCurrent(hal.layout(device)),
-              MicrophoneSelection.stillAcceptable(choice, now: hal.candidate(device))
+              prepared.accepts(hal.candidate(device)),
+              !inbox.formatChanged
         else {
             try release()
             return nil

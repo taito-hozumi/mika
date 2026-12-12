@@ -39,6 +39,7 @@ final class FakeMicrophoneHAL: MicrophoneHAL, @unchecked Sendable {
         var startSeconds = 0.0
         var clock: UInt64 = 0
         var calls: [String] = []
+        var startedIDs: [AudioObjectID] = []
         var rings: [OpaquePointer] = []
         var listeners: [(token: Token, selector: AudioObjectPropertySelector, changed: @Sendable () -> Void)] = []
         var queue: DispatchQueue?
@@ -131,9 +132,11 @@ final class FakeMicrophoneHAL: MicrophoneHAL, @unchecked Sendable {
     func resolve(uid: String) -> PinnedLookup {
         with { state in
             if state.resolveFails { return .failed }
-            if let resolved = state.resolvable[uid] { return .found(resolved) }
-            return state.devices.first { $0.candidate.uid == uid && state.alive[$0.id] == true }
-                .map { .found($0.candidate) } ?? .absent
+            let candidate = state.resolvable[uid] ?? state.devices.first {
+                $0.candidate.uid == uid && state.alive[$0.id] == true
+            }?.candidate
+            guard let candidate else { return .absent }
+            return .resolved(uid: uid, candidate: candidate)
         }
     }
 
@@ -163,6 +166,7 @@ final class FakeMicrophoneHAL: MicrophoneHAL, @unchecked Sendable {
     func start(_ device: AudioObjectID, _ ioProc: AudioDeviceIOProcID) -> OSStatus {
         let (status, hook, ring) = with { state in
             state.calls.append("start")
+            state.startedIDs.append(device)
             state.clock += AVAudioTime.hostTime(forSeconds: state.startSeconds)
             return (state.startStatus, state.onStart, state.rings.last)
         }
@@ -221,6 +225,7 @@ final class FakeCapture: DeviceCapture {
     var failUntil: UInt64 = 0
     /// How long opening takes before IO starts, on the test clock.
     var advanceOnStart: (() -> Void)?
+    var onStart: ((AudioInbox) -> Void)?
     var stopError: (any Error)?
     /// How long stopping takes, on the test clock.
     var advanceOnStop: (() -> Void)?
@@ -240,7 +245,9 @@ final class FakeCapture: DeviceCapture {
         if clock() < failUntil { throw CaptureFormatUnavailable(track: track) }
         advanceOnStart?()
         startedAt = clock()
-        return try AudioInbox(track: track, rate: 48_000, channels: track == .system ? 2 : 1)
+        let inbox = try AudioInbox(track: track, rate: 48_000, channels: track == .system ? 2 : 1)
+        onStart?(inbox)
+        return inbox
     }
 
     func stop() throws {
@@ -830,12 +837,33 @@ final class MicrophoneCaptureTests: XCTestCase {
         XCTAssertTrue(report["mic"] is NSNull)
         XCTAssertEqual(report["message"] as? String, MicrophoneSelection.pinnedLookupFailedMessage)
     }
+
+    func testResolvedPinWithUnreadableTransportDoesNotMeanAbsent() throws {
+        let hal = FakeMicrophoneHAL()
+        let hidden = AudioInputCandidate(uid: "hidden", name: "Hidden", transport: nil, inputChannels: 1)
+        hal.with { $0.resolvable[hidden.uid] = hidden }
+        XCTAssertEqual(hal.resolve(uid: hidden.uid), .failed)
+        XCTAssertEqual(hal.resolve(uid: "missing"), .absent)
+        let report = try devicesReport(pinnedUID: hidden.uid, list: hal.visibleDevices, resolve: hal.resolve)
+        XCTAssertTrue(report["mic"] is NSNull)
+        XCTAssertEqual(report["message"] as? String, MicrophoneSelection.pinnedLookupFailedMessage)
+        XCTAssertThrowsError(try MicrophoneCapture(pinnedUID: hidden.uid, hal: hal).prepareForStart()) {
+            XCTAssertEqual($0.localizedDescription, MicrophoneSelection.pinnedLookupFailedMessage)
+        }
+        XCTAssertEqual(hal.count("start"), 0, "the visible default was not substituted")
+    }
+}
+
+private extension TrackSession {
+    @discardableResult
+    func start(pause: () throws -> Bool = { false }) throws -> Bool {
+        try startTracks([self], shouldStop: { false }, pause: pause)
+    }
 }
 
 final class TrackSessionTests: XCTestCase {
     private func withSession(
         _ track: Track, clock: TestClock, rotate: String = "60", now: (() -> UInt64)? = nil,
-        select: ((_ checkDeadline: () throws -> Void) throws -> Void)? = nil,
         device: @escaping () -> any DeviceCapture,
         _ test: (TrackSession, Events) throws -> Void
     ) throws {
@@ -851,9 +879,7 @@ final class TrackSessionTests: XCTestCase {
             events.all.append(event)
             events.onEvent?(event)
         }
-        let session = TrackSession(track: track, writer: writer, clock: now, select: select) { checkDeadline in
-            try ActiveCapture.open(device(), writer: writer, checkDeadline: checkDeadline, now: now)
-        }
+        let session = TrackSession(track: track, writer: writer, clock: now, device: device)
         try test(session, events)
     }
 
@@ -1250,7 +1276,7 @@ final class TrackSessionTests: XCTestCase {
         }
     }
 
-    /// A microphone session chosen with the recorder's own `select`, on a fake HAL.
+    /// Use the same microphone preparation and startup as the recorder, on a fake HAL.
     private func withSystemAndMicrophone(
         _ hal: FakeMicrophoneHAL, pinnedUID: String? = nil, systemStartSeconds: Double = 0,
         _ test: (TrackSession, TrackSession, FakeCapture) throws -> Void
@@ -1265,10 +1291,6 @@ final class TrackSessionTests: XCTestCase {
         try withSession(.system, clock: clock, now: { hal.now() }, device: { system }) { systemSession, _ in
             try withSession(
                 .mic, clock: clock, now: { hal.now() },
-                select: { checkDeadline in
-                    try checkDeadline()
-                    _ = try MicrophoneCapture(pinnedUID: pinnedUID, hal: hal).select()
-                },
                 device: { MicrophoneCapture(pinnedUID: pinnedUID, hal: hal) }
             ) { micSession, _ in
                 try test(systemSession, micSession, system)
@@ -1294,7 +1316,7 @@ final class TrackSessionTests: XCTestCase {
             XCTAssertEqual(pauses, 1)
             XCTAssertEqual(system.starts, 1)
             XCTAssertEqual(hal.count("start"), 1)
-            XCTAssertEqual(hal.count("list"), 3, "two to choose, one to open")
+            XCTAssertEqual(hal.count("list"), 2, "only the two attempts before system IO")
         }
         // A choice that fails ends the start before any IO opened.
         let refusing = FakeMicrophoneHAL()
@@ -1319,51 +1341,175 @@ final class TrackSessionTests: XCTestCase {
         }
     }
 
-    // MARK: Round 5
+    private final class StartupControl: RecordingControl {
+        var authorized = false
+        var cancelled = false
 
-    func testSystemAudioIsCollectedWhileTheMicrophoneRetriesAfterIt() throws {
-        // The microphone is chosen, system audio starts, then the microphone's list cannot be
-        // read for three seconds while six seconds of system audio arrive (more than its ring
-        // holds). Every frame is kept, nothing is emitted before `ready`, and nothing overruns.
-        let hal = FakeMicrophoneHAL()
-        let clock = TestClock(0)
-        let system = FakeCapture(.system) { hal.now() }
-        try withSession(.system, clock: clock, now: { hal.now() }, device: { system }) { systemSession, systemEvents in
-            try withSession(
-                .mic, clock: clock, now: { hal.now() },
-                select: { checkDeadline in
-                    try checkDeadline()
-                    _ = try MicrophoneCapture(hal: hal).select()
-                },
-                device: { MicrophoneCapture(hal: hal) }
-            ) { micSession, micEvents in
-                hal.with { $0.listSequence = [true] + Array(repeating: false, count: 30) + [true] }
-                let start = mach_absolute_time()
-                var pushed = 0
-                XCTAssertTrue(try startTracks([micSession, systemSession], shouldStop: { false }) {
-                    let inbox = try XCTUnwrap(systemSession.capture?.inbox)
-                    pushAudio(
-                        inbox, channels: 2, frames: 9_600,
-                        hostTime: start + AVAudioTime.hostTime(forSeconds: Double(pushed) / 48_000)
-                    )
-                    pushed += 9_600
-                    hal.advance(0.1)
-                    return false
-                })
-                XCTAssertEqual(pushed, 288_000)
-                XCTAssertTrue(systemEvents.all.isEmpty, "nothing before ready")
-                XCTAssertTrue(micEvents.all.isEmpty, "nothing before ready")
-                // `ready`, then the recording loop and the stop, as the recorder runs them.
-                try systemSession.step()
-                try micSession.step()
-                systemSession.stopCapture()
-                micSession.stopCapture()
-                try systemSession.drainRemaining()
-                try systemSession.writer.finish()
-                XCTAssertEqual(systemEvents.warnings, [], "no overrun, no gap")
-                XCTAssertEqual(systemEvents.all.compactMap { $0["event"] as? String }, ["segment"])
-                XCTAssertEqual(systemEvents.segments.compactMap { $0["frames"] as? Int }.reduce(0, +), 288_000 / 3)
+        func authorizeMicrophone() -> Bool {
+            authorized = true
+            return true
+        }
+
+        func shouldStop(waitMilliseconds: Int32) -> Bool {
+            XCTAssertNotEqual(waitMilliseconds, 100, "unexpected device list retry")
+            return cancelled || waitMilliseconds != 0  // stop at the first recording loop tick
+        }
+    }
+
+    /// Run the recorder through its normal ready and shutdown paths, using only fake inputs.
+    private func withRecorder(
+        _ hal: FakeMicrophoneHAL,
+        _ test: (Recorder, StartupControl, FakeCapture, Events) throws -> Void
+    ) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let options = try RecordOptions(["--source", "both", "--out-dir", directory.path])
+        let system = FakeCapture(.system, clock: hal.now)
+        let control = StartupControl()
+        let events = Events()
+        system.advanceOnStart = {
+            XCTAssertTrue(control.authorized)
+            XCTAssertEqual(hal.count("list"), 1)
+            XCTAssertEqual(hal.count("layout"), 1)
+            XCTAssertEqual(hal.count("create"), 0)
+            XCTAssertEqual(hal.count("start"), 0)
+        }
+        system.onStart = { pushAudio($0, channels: 2, frames: 9_600) }
+        let recorder = Recorder(options: options, control: control, emit: { events.all.append($0) }) { track in
+            switch track {
+            case .mic: MicrophoneCapture(hal: hal)
+            case .system: system
             }
+        }
+        try test(recorder, control, system, events)
+    }
+
+    func testStartupDoesNotListAgainAfterSystemStarts() throws {
+        let hal = FakeMicrophoneHAL()
+        try withRecorder(hal) { recorder, _, system, events in
+            hal.with { $0.listSequence = [true, false] }
+            try recorder.run()
+            XCTAssertEqual(hal.count("list"), 1)
+            XCTAssertEqual(hal.count("start"), 1)
+            XCTAssertEqual(hal.count("stop"), 1)
+            XCTAssertEqual(system.stops, 1)
+            XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["ready", "segment", "stopped"])
+            XCTAssertEqual(events.segments.first?["frames"] as? Int, 3_200)
+        }
+    }
+
+    private let forbidden: [UInt32?] = [
+        AudioTransport.continuityCaptureWireless, AudioTransport.continuityCaptureWired,
+        AudioTransport.continuityCapture, AudioTransport.aggregate, AudioTransport.autoAggregate,
+        nil, 0, AudioTransport.fourCC("zzzz"),
+    ]
+
+    func testForbiddenTransportNeverStartsFromSelectionOrReopen() throws {
+        for transport in forbidden {
+            let hal = FakeMicrophoneHAL()
+            let candidate = AudioInputCandidate(
+                uid: "usb", name: "Input", transport: transport, inputChannels: 1, isDefault: true
+            )
+            hal.with { $0.devices = [.init(id: FakeMicrophoneHAL.usbID, candidate: candidate, isHidden: false)] }
+            for pin in [nil, "usb"] as [String?] {
+                let mic = MicrophoneCapture(pinnedUID: pin, hal: hal)
+                XCTAssertThrowsError(try mic.prepareForStart())
+                XCTAssertThrowsError(try mic.start())
+                XCTAssertTrue(inputDeviceReport([candidate], pinnedUID: pin)["mic"] is NSNull)
+            }
+            try withRecorder(hal) { recorder, _, system, events in
+                XCTAssertThrowsError(try recorder.run())
+                XCTAssertEqual(system.starts, 0)
+                XCTAssertTrue(events.all.isEmpty)
+            }
+            XCTAssertEqual(hal.count("start"), 0, AudioTransport.describe(transport))
+        }
+    }
+
+    func testFallbackAndReopenNeverStartTheForbiddenDefault() throws {
+        for transport in forbidden {
+            let hal = FakeMicrophoneHAL()
+            let local = FakeMicrophoneHAL.builtInID
+            let candidate = AudioInputCandidate(
+                uid: "usb", name: "Input", transport: transport, inputChannels: 1, isDefault: true
+            )
+            hal.with {
+                $0.devices = [
+                    .init(id: FakeMicrophoneHAL.usbID, candidate: candidate, isHidden: false),
+                    FakeMicrophoneHAL.device(local, "local", AudioTransport.builtIn),
+                ]
+                $0.alive[local] = true
+                $0.layouts[local] = .usable(FakeMicrophoneHAL.layout(48_000))
+            }
+            let clock = TestClock(hal.now())
+            try withSession(.mic, clock: clock, device: { MicrophoneCapture(hal: hal) }) { session, _ in
+                try session.start()
+                _ = try reopen(session, clock: clock, at: 101)
+                session.stopCapture()
+                XCTAssertEqual(hal.with { $0.startedIDs }, [local, local], AudioTransport.describe(transport))
+            }
+        }
+    }
+
+    func testChangedPreparedDeviceAbortsWithoutReadyAndFinalizesSystemAudio() throws {
+        let base = FakeMicrophoneHAL.device(FakeMicrophoneHAL.usbID, "usb", AudioTransport.usb).candidate
+        var replaced = base
+        replaced.uid = "replacement"
+        var changedChannels = base
+        changedChannels.inputChannels = 2
+        var changes: [AudioInputCandidate?] = [nil, replaced, changedChannels]
+        for transport in forbidden + [AudioTransport.thunderbolt] {
+            var changed = base
+            changed.transport = transport
+            changes.append(changed)
+        }
+        for changed in changes {
+            let hal = FakeMicrophoneHAL()
+            try withRecorder(hal) { recorder, _, system, events in
+                hal.with { $0.candidateSequence = [changed] }
+                XCTAssertThrowsError(try recorder.run()) { XCTAssertTrue($0 is CaptureFormatUnavailable) }
+                XCTAssertEqual(hal.count("list"), 1)
+                XCTAssertEqual(hal.count("start"), 0)
+                XCTAssertEqual(hal.count("destroy"), 1)
+                XCTAssertTrue(hal.with { $0.listeners.isEmpty })
+                XCTAssertEqual(system.stops, 1)
+                XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["segment"])
+                XCTAssertEqual(events.segments.first?["track"] as? String, "system")
+                XCTAssertEqual(events.segments.first?["frames"] as? Int, 3_200)
+            }
+        }
+    }
+
+    func testLayoutChangeBeforeOrAfterStartNeverReselectsOrEmitsReady() throws {
+        let old = HALInputLayout.Check.usable(FakeMicrophoneHAL.layout(48_000))
+        let changed = HALInputLayout.Check.usable(FakeMicrophoneHAL.layout(48_000, streamID: 501))
+        for afterStart in [false, true] {
+            let hal = FakeMicrophoneHAL()
+            try withRecorder(hal) { recorder, _, system, events in
+                hal.with { $0.layoutSequence = afterStart ? [old, old, changed] : [old, changed] }
+                XCTAssertThrowsError(try recorder.run()) { XCTAssertTrue($0 is CaptureFormatUnavailable) }
+                XCTAssertEqual(hal.count("list"), 1)
+                XCTAssertEqual(hal.count("start"), afterStart ? 1 : 0)
+                XCTAssertEqual(hal.count("stop"), afterStart ? 1 : 0)
+                XCTAssertEqual(hal.count("destroy"), 1)
+                XCTAssertTrue(hal.with { $0.listeners.isEmpty })
+                XCTAssertEqual(system.stops, 1)
+                XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["segment"])
+                XCTAssertEqual(events.segments.first?["track"] as? String, "system")
+            }
+        }
+    }
+
+    func testStopDuringSystemStartCancelsPreparedMicrophone() throws {
+        let hal = FakeMicrophoneHAL()
+        try withRecorder(hal) { recorder, control, system, events in
+            system.onStart = { _ in control.cancelled = true }
+            try recorder.run()
+            XCTAssertEqual(hal.count("create"), 0)
+            XCTAssertEqual(hal.count("start"), 0)
+            XCTAssertEqual(system.stops, 1)
+            XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["stopped"])
         }
     }
 

@@ -3,7 +3,12 @@ import Darwin
 import Foundation
 import RecorderSupport
 
-final class StopControl: @unchecked Sendable {
+protocol RecordingControl {
+    func shouldStop(waitMilliseconds: Int32) throws -> Bool
+    func authorizeMicrophone() throws -> Bool
+}
+
+final class StopControl: RecordingControl, @unchecked Sendable {
     private let lock = NSLock()
     private var micAuthorized: Bool?
 
@@ -128,7 +133,7 @@ struct CaptureReopen {
 
     /// The one deadline check. Every attempt enters through it (`poll`), and so does every
     /// capture generation an attempt builds (`DeviceCapture.start(checkDeadline:)`) and every
-    /// device-list retry when recording starts (`TrackSession.start`): none starts after the
+    /// device-list retry when recording starts (`TrackSession.prepareForStart`): none starts after the
     /// deadline. A capture that started before it and was kept still gets its first-batch
     /// grace (`expiredBeforeAudio`).
     func checkDeadline(at time: UInt64) throws {
@@ -224,69 +229,44 @@ final class TrackSession {
     let track: Track
     let writer: TrackWriter
     private let clock: () -> UInt64
-    private let openCapture: (_ checkDeadline: () throws -> Void) throws -> ActiveCapture
-    private let selectDevice: ((_ checkDeadline: () throws -> Void) throws -> Void)?
+    private let makeDevice: () -> any DeviceCapture
     private let opened: (ActiveCapture) throws -> Void
     private(set) var capture: ActiveCapture?
     private(set) var reopening: CaptureReopen?
-    /// Batches collected from the ring before `ready` (`collect`), written first by `drain`.
-    private var held: [AudioBatch] = []
 
     init(
         track: Track, writer: TrackWriter, clock: @escaping () -> UInt64 = { mach_continuous_time() },
-        select: ((_ checkDeadline: () throws -> Void) throws -> Void)? = nil,
-        open: @escaping (_ checkDeadline: () throws -> Void) throws -> ActiveCapture, opened: @escaping (ActiveCapture) throws -> Void = { _ in }
+        device: @escaping () -> any DeviceCapture, opened: @escaping (ActiveCapture) throws -> Void = { _ in }
     ) {
         self.track = track
         self.writer = writer
         self.clock = clock
-        openCapture = open
-        selectDevice = select
+        makeDevice = device
         self.opened = opened
     }
 
-    /// Opens the track when recording starts. Only a device list Core Audio could not read
-    /// is retried, every time `pause` returns (about 100 ms), within five seconds checked by
-    /// `CaptureReopen.checkDeadline` at the entry of every attempt (right after each pause)
-    /// and of every generation; any other failure, a format not settled included, ends the
-    /// start at once. `pause` returns true when a stop was requested: the start then returns
-    /// false without a capture.
-    @discardableResult
-    func start(pause: () throws -> Bool = { false }) throws -> Bool {
-        try retryingDeviceList(pause: pause) { checkDeadline in
-            let capture = try openCapture(checkDeadline)
-            self.capture = capture
-            try opened(capture)
-        }
-    }
-
-    /// Chooses the device without opening any IO (the microphone; nothing for system audio),
-    /// with the same device-list retries and deadline as `start`. The recorder does this for
-    /// every track before it starts any IO, so retrying never leaves another track's audio
-    /// unread, and a choice that fails ends the start before any IO opened.
-    func select(pause: () throws -> Bool = { false }) throws -> Bool {
-        guard let selectDevice else { return true }
-        return try retryingDeviceList(pause: pause, selectDevice)
-    }
-
-    /// Runs `body` until it succeeds, retrying only a device list Core Audio could not read,
-    /// within five seconds checked by `CaptureReopen.checkDeadline` at the entry of every
-    /// attempt (right after each pause) and passed to `body` for each generation it builds.
-    private func retryingDeviceList(
-        pause: () throws -> Bool, _ body: (_ checkDeadline: () throws -> Void) throws -> Void
-    ) throws -> Bool {
+    /// Preparation performs no IO. Only a failed device list or unresolved pin can wait.
+    /// A stop while waiting cancels startup before any track has started.
+    func prepareForStart(pause: () throws -> Bool) throws -> (any DeviceCapture)? {
+        let device = makeDevice()
+        guard track == .mic else { return device }
         var gate = CaptureReopen(now: clock(), checksDeadlineBeforeOpening: true)
         while true {
             try gate.checkDeadline(at: clock())
-            let check = gate
             do {
-                try body { try check.checkDeadline(at: clock()) }
-                return true
+                try device.prepareForStart()
+                return device
             } catch let error as CaptureFormatUnavailable where error.kind == .deviceList {
                 gate.failed(error)
-                if try pause() { return false }
+                if try pause() { return nil }
             }
         }
+    }
+
+    func start(_ device: any DeviceCapture) throws {
+        let capture = try ActiveCapture.open(device, writer: writer, now: clock)
+        self.capture = capture
+        try opened(capture)
     }
 
     func step() throws {
@@ -294,7 +274,9 @@ final class TrackSession {
             let result: CaptureReopen.Result
             do {
                 result = try reopen.poll(clock: clock) { checkDeadline in
-                    let capture = try openCapture(checkDeadline)
+                    let capture = try ActiveCapture.open(
+                        makeDevice(), writer: writer, checkDeadline: checkDeadline, now: clock
+                    )
                     self.capture = capture
                     return capture.device.startedAt
                 }
@@ -377,23 +359,7 @@ final class TrackSession {
         }
     }
 
-    /// Takes the batches waiting in the ring into memory without converting or writing them,
-    /// so nothing is emitted: used before `ready`, while another track retries its start.
-    /// `drain` writes them first, in order. Drops are reported by `drain`, after `ready`.
-    func collect() {
-        guard let capture else { return }
-        let clock = CaptureClock()
-        for _ in 0..<capture.inbox.capacity {
-            guard let batch = capture.inbox.pop(clock: clock) else { break }
-            capture.watchdog.received(at: batch.arrivalTime)
-            held.append(batch)
-        }
-    }
-
     private func drain(_ capture: ActiveCapture) throws {
-        while !held.isEmpty {
-            try write(held.removeFirst(), capture)
-        }
         let clock = CaptureClock()
         for _ in 0..<capture.inbox.capacity {
             guard let batch = capture.inbox.pop(clock: clock) else { break }
@@ -426,65 +392,63 @@ final class TrackSession {
     }
 }
 
-/// Starts the tracks before `ready`, in two passes. First every track chooses its device
-/// without opening IO: the microphone's device-list retries, refusals and selection all
-/// happen, and fail, before any IO starts, so no ring waits unread on them. Then IO starts as
-/// in protocol v1, system audio first and the microphone right after it: a system audio start
-/// that takes long (a permission dialog) never leaves microphone audio piling up unread.
-/// True when every track opened (the recorder then emits `ready`); false when a stop was
-/// requested first.
+/// Prepare before any IO. System audio starts first so a permission prompt cannot
+/// leave the microphone running. Starting the prepared microphone never selects again.
 func startTracks(
     _ sessions: [TrackSession], shouldStop: () throws -> Bool, pause: () throws -> Bool
 ) throws -> Bool {
-    let ioOrder = sessions.filter { $0.track == .system } + sessions.filter { $0.track != .system }
-    for phase in [true, false] {
-        var started: [TrackSession] = []
+    do {
+        var prepared: [(TrackSession, any DeviceCapture)] = []
+        let ioOrder = sessions.filter { $0.track == .system } + sessions.filter { $0.track == .mic }
         for session in ioOrder {
             if try shouldStop() { return false }
-            do {
-                // While a track waits to retry, the tracks whose IO already started keep their
-                // audio collected (in memory, without writing anything before `ready`).
-                let collecting: () throws -> Bool = {
-                    started.forEach { $0.collect() }
-                    return try pause()
-                }
-                let done = phase ? try session.select(pause: pause) : try session.start(pause: collecting)
-                guard done else { return false }
-                if !phase { started.append(session) }
-            } catch {
-                if try shouldStop() { return false }
-                throw error
-            }
+            guard let device = try session.prepareForStart(pause: pause) else { return false }
+            prepared.append((session, device))
         }
+        for (session, device) in prepared {
+            if try shouldStop() { return false }
+            try session.start(device)
+        }
+        return try !shouldStop()
+    } catch {
+        if try shouldStop() { return false }
+        throw error
     }
-    return true
 }
 
 final class Recorder {
     private let options: RecordOptions
-    private let output: EventOutput
+    private let emit: ([String: Any]) throws -> Void
     private let tracks: [Track]
-    private let control = StopControl()
+    private let control: any RecordingControl
     private let writers: [Track: TrackWriter]
     private var sessions: [Track: TrackSession] = [:]
     private var readySent = false
     private var micNotice = MicrophoneNotice()
 
-    init(options: RecordOptions, output: EventOutput) {
+    convenience init(options: RecordOptions, output: EventOutput) {
+        self.init(options: options, control: StopControl(), emit: output.emit) { track in
+            switch track {
+            case .mic: MicrophoneCapture(pinnedUID: options.micDevice)
+            case .system: SystemCapture()
+            }
+        }
+    }
+
+    init(
+        options: RecordOptions, control: any RecordingControl, emit: @escaping ([String: Any]) throws -> Void,
+        device: @escaping (Track) -> any DeviceCapture
+    ) {
         self.options = options
-        self.output = output
+        self.control = control
+        self.emit = emit
         tracks = options.source.tracks
         writers = Dictionary(uniqueKeysWithValues: tracks.map {
-            ($0, TrackWriter($0, options: options, event: output.emit))
+            ($0, TrackWriter($0, options: options, event: emit))
         })
         for (track, writer) in writers {
             sessions[track] = TrackSession(
-                track: track, writer: writer,
-                select: track == .mic ? { checkDeadline in
-                    try checkDeadline()
-                    _ = try MicrophoneCapture(pinnedUID: options.micDevice).select()
-                } : nil,
-                open: { [unowned self] in try openCapture(track, writer: writer, checkDeadline: $0) },
+                track: track, writer: writer, device: { device(track) },
                 opened: { [unowned self] in try announce($0) }
             )
         }
@@ -521,11 +485,11 @@ final class Recorder {
         }
 
         if let failure { throw failure }
-        try output.emit(["event": "stopped"])
+        try emit(["event": "stopped"])
     }
 
     private func ready() throws {
-        try output.emit([
+        try emit([
             "event": "ready", "version": version,
             "tracks": tracks.map(\.rawValue), "synthetic": options.synthetic != nil,
         ])
@@ -534,7 +498,7 @@ final class Recorder {
     }
 
     private func runSynthetic(_ synthetic: Synthetic) throws {
-        if try control.shouldStop() { return }
+        if try control.shouldStop(waitMilliseconds: 0) { return }
         let wallStart = Date().timeIntervalSince1970
         let start = DispatchTime.now().uptimeNanoseconds
         let maximum = options.duration.map { Int($0 * Double(sampleRate)) } ?? Int.max
@@ -565,22 +529,15 @@ final class Recorder {
     }
 
     private func startDevices() throws -> Bool {
-        if try control.shouldStop() { return false }
+        if try control.shouldStop(waitMilliseconds: 0) { return false }
         if writers[.mic] != nil {
             guard try control.authorizeMicrophone() else { return false }
         }
         return try startTracks(
-            [Track.system, .mic].compactMap { sessions[$0] },
-            shouldStop: { try control.shouldStop() },
+            tracks.compactMap { sessions[$0] },
+            shouldStop: { try control.shouldStop(waitMilliseconds: 0) },
             pause: { try control.shouldStop(waitMilliseconds: 100) }
         )
-    }
-
-    private func openCapture(
-        _ track: Track, writer: TrackWriter, checkDeadline: () throws -> Void
-    ) throws -> ActiveCapture {
-        let device: any DeviceCapture = track == .mic ? MicrophoneCapture(pinnedUID: options.micDevice) : SystemCapture()
-        return try ActiveCapture.open(device, writer: writer, checkDeadline: checkDeadline) { mach_continuous_time() }
     }
 
     private func announce(_ capture: ActiveCapture) throws {
