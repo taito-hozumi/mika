@@ -257,6 +257,39 @@ private let fallback =
     #expect(f.model.status?.recentSegments.isEmpty == true)
   }
 
+  @Test func hiddenPreviewDiscardsInFlightSegmentsAndRequestsZero() async throws {
+    let f = Fake()
+    try await f.open()
+    let m = f.model
+    #expect(m.status?.recentSegments.count == 1)
+    f.delay = true
+    m.refresh()
+    try await wait { f.blocked != nil }
+    m.hidePreview = true
+    #expect(m.status?.recentSegments.isEmpty == true)
+    f.delay = false
+    f.blocked?.resume()
+    try await wait { f.calls.count == 3 }
+    #expect(f.calls.last == ["status", "--json", "--recent", "0"])
+    #expect(m.status?.recentSegments.isEmpty == true)
+    m.hidePreview = false
+    try await wait { m.status?.recentSegments.count == 1 }
+    #expect(f.calls.last == ["status", "--json", "--recent", "5"])
+  }
+
+  @Test func externalSystemAudioCannotBeControlledFromPanel() async throws {
+    let f = Fake()
+    f.reply = external.replacingOccurrences(of: "both", with: "system")
+    try await f.open()
+    let m = f.model
+    #expect(m.status?.recording.source == .system && m.source == nil)
+    #expect(!m.canStart && !m.canStop)
+    m.start()
+    m.stop()
+    m.requestQuit()
+    #expect(m.canQuit && f.commands.isEmpty && m.status?.recording.state == .recording)
+  }
+
   @Test func meetingAndCancellationBeforeReady() async throws {
     let f = Fake()
     try await f.open()
