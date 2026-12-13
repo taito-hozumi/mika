@@ -35,3 +35,4 @@ vectors-*.bin
 *.onnx
 *.onnx_data
 /recorder/.build/
+/mic-policy/.build/

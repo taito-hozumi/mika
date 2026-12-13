@@ -173,8 +173,8 @@ final class MicrophoneSelectionTests: XCTestCase {
             guard case .defaultNotUsable("Input agg", let why) = choice.reason else {
                 return XCTFail("\(label): \(choice.reason)")
             }
-            XCTAssertTrue(why.contains("aggregate"), label)
-            XCTAssertTrue(why.contains("Continuity"), label)
+            XCTAssertTrue(why.message.contains("aggregate"), label)
+            XCTAssertTrue(why.message.contains("Continuity"), label)
             XCTAssertEqual(choice.reasonCode, "unusable_default", label)
             XCTAssertTrue(choice.needsWarning, label)
             choice = try chosen([aggregate, device("usb", T.usb)])
@@ -305,7 +305,7 @@ final class MicrophoneSelectionTests: XCTestCase {
         ])
         XCTAssertEqual(choice.device.uid, "builtin")
         guard case .defaultNotUsable(_, let why) = choice.reason else { return XCTFail("\(choice.reason)") }
-        XCTAssertTrue(why.contains("format"))
+        XCTAssertTrue(why.message.contains("format"))
         // A built-in microphone in such a format is passed over for a wired one.
         choice = try chosen([
             device("phone", T.continuityCaptureWireless, isDefault: true),
