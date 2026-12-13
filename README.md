@@ -19,26 +19,26 @@
 
 ## Quick start
 
-**As little as 5 minutes for initial setup** with the [prerequisites](docs/details.md#requirements) installed. Allow extra time for downloads and builds. Speech models (~2.5 GB) are a separate step.
+**`pip install mika` installs a different project.** The distribution name here is `mika-voice-memory`. The command and Python import remain `mika`. Use this checkout for recording because the wheel does not include the Swift helper.
+
+Aim for a **five-minute first transcript** with the [prerequisites](docs/details.md#requirements) ready. Allow extra time for builds, downloads (~2.47 GB) and permission prompts.
 
 ```sh
 git clone https://github.com/taito-hozumi/mika.git
 cd mika
-uv sync --locked --extra mcp --extra asr        # add --extra search for local search models
-swift build -c release --package-path recorder  # build the recording helper
-uv run mika doctor   # check the environment
-uv run mika setup    # create the config, database and audio directory
-uv run mika status   # show paths and queue counts
+uv sync --locked --extra asr --extra mcp --extra setup
+.venv/bin/mika init
+.venv/bin/mika record --source mic --rotate-seconds 10
+# Allow microphone access, say "blue notebook", press Ctrl+C once and wait.
+.venv/bin/mika tail
 ```
 
-[Place the speech models](docs/details.md#speech-recognition-models) and check [permissions](docs/details.md#permissions). Try the mic first. Say “the blue notebook is ready,” press Ctrl+C and wait for transcription to finish.
+In `mika init`, choose `speech` and approve the helper build if needed. Enter absolute paths or choose `fetch` for ASR and VAD. Press Enter to skip optional search models. Review each source, license and size. Only approved models are downloaded. Hosts see your IP address and requested files. Recording, transcription and search run offline.
 
-```sh
-uv run mika record --rotate-seconds 10
-uv run mika tail
-```
-
-Use `uv run mika record --system` for both tracks. [Connect an MCP client](docs/details.md#search-transcripts-over-mcp) and ask “When did I mention the blue notebook?”
+- If no transcript appears, check `.venv/bin/mika status` for pending or failed chunks, [permissions](docs/details.md#permissions) and, if needed, run `.venv/bin/mika worker --once`.
+- For recording only, use `init --profile record` and `record --no-transcribe`. For storage only, use `init --profile storage --offline`. For search models, add `--extra search` at sync and run `mika index` for existing data. Include every extra you need each time you sync.
+- [Manual placement](docs/details.md#speech-recognition-models) and `mika setup` still work. Editing existing TOML requires the `setup` extra.
+- AI clients may send results off your Mac. Run `.venv/bin/mika init --print-mcp codex` to print registration instructions. Also accepts `claude-code` and `claude-desktop`. No client files are edited. [Connection guide](docs/details.md#search-transcripts-over-mcp)
 
 ## Status
 
@@ -48,14 +48,14 @@ v0.2.0 · Developer preview · [Roadmap](docs/roadmap.md) (Japanese)
 | --- | --- |
 | Local store, `setup`, `doctor`, `status`, `tail`, `list`, `show` | Works |
 | Recording the microphone and system audio with `mika record` and the Swift helper | Works |
-| Local speech recognition (Qwen3-ASR on MLX) and voice activity detection (Silero VAD) | Works with models you place yourself |
+| Local speech recognition (Qwen3-ASR on MLX) and voice activity detection (Silero VAD) | Works with approved downloads or local paths |
 | Transcription worker `mika worker` (always on, or `--once`) | Works |
 | Search over stdio MCP (full-text, optional local ONNX embeddings and reranking) | Works |
 | Import and search of Claude Code and Codex conversation logs | Works |
 | Start and stop recording from the menu bar | Works (build from source) |
 | Recording across two Macs | Not yet |
 
-After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.2.0.dmg` in `menubar/.build/`. Select this checkout’s `.venv/bin/mika` in the app settings.
+After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.2.0.dmg` in `menubar/.build/`. Use `mika init --write-cli` to suggest this environment to the app. In Settings, select the CLI, review storage paths and save to check status. Suggestions never replace saved settings automatically.
 
 ## Full guide
 

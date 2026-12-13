@@ -16,7 +16,7 @@ v0.2.0 は開発者向けのプレビュー版です。文字起こしには手�
 | --- | --- |
 | ローカル保存先・CLI（`setup` / `doctor` / `status` / `tail` / `list` / `show`） | 動作します |
 | `mika record` と Swift 製の録音ヘルパーによる、マイクとシステム音声の録音 | 動作します |
-| ローカルの音声認識（MLX 版 Qwen3-ASR）と発話検出（Silero VAD） | 動作します（モデルは利用者が配置） |
+| ローカルの音声認識（MLX 版 Qwen3-ASR）と発話検出（Silero VAD） | 動作します（個別同意で取得、または手動配置） |
 | 文字起こしワーカー `mika worker`（常駐、または `--once`） | 動作します |
 | stdio MCP 経由の検索（全文検索＋任意のローカル ONNX 意味検索・再ランク） | 動作します |
 | Claude Code / Codex の会話ログ取り込み・検索 | 動作します |
@@ -47,6 +47,21 @@ CLI と録音ヘルパーのセットアップ後、リポジトリ直下で `./
 
 リポジトリを取得し、依存パッケージと録音ヘルパーを用意してから、環境診断と初期セットアップを行います。
 
+[対話形式の導入](../README.ja.md#クイックスタート)では、録音ヘルパーとモデルの準備から保存先の初期化まで `mika init` が案内します。スクリプトから使う場合は、先に依存とヘルパーを準備し、計画を確認します。
+
+```sh
+.venv/bin/mika init --plan --profile speech --fetch asr,vad --json
+.venv/bin/mika init --non-interactive --profile speech --fetch asr,vad \
+  --accept "asr@$ASR_DIGEST" --accept "vad@$VAD_DIGEST" --apply
+.venv/bin/mika init --non-interactive --profile storage --offline --apply
+```
+
+`--plan` はファイルを作らず、外部コマンドや通信も実行しません。`blockers` を解消し、取得元とライセンスを確認してから、各 `models[].accept` の @ 以降を上の変数に設定してください。`--fetch` の選択肢は `asr,vad,embedding,reranker` です。手元のモデルは `--local asr=/絶対パス` で指定できます。出所は検証されません。`--disable-vad` では無音部分も認識処理の対象になります。
+
+既存値の変更には計画に出たキーごとに `--replace vad.enabled` などと `--config-sha256` に続けて元のハッシュを指定します。変更前の TOML は同じフォルダにバックアップされます。`--apply` は DB の初期化・移行と中断録音の回復も許可します。設定反映後に DB 処理で失敗した場合は `mika setup` で再開してください。
+
+### 手動で準備する場合
+
 ```sh
 git clone https://github.com/taito-hozumi/mika.git
 cd mika
@@ -74,7 +89,7 @@ uv run mika status   # 保存場所や待ち行列の件数を確認
 
 ### 音声認識のモデルを配置する
 
-Mika は 2 つのローカルモデルで文字起こしを行います。**モデルを自動でダウンロードすることはありません**。それぞれあらかじめ自分で取得し、ライセンスを確認したうえで、`config.toml` にローカルのパスを書いてください。
+Mika は 2 つのローカルモデルで文字起こしを行います。**モデルを自動でダウンロードすることはありません**。`mika init` で個別に取得を許可するか、以下の手順で手動配置してください。
 
 | モデル | 役割 | 取得元 | ライセンス | 設定キー |
 | --- | --- | --- | --- | --- |

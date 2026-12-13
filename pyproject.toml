@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "mika"
+name = "mika-voice-memory"
 version = "0.2.0"
 description = "Local voice memory for Apple Silicon Macs"
 readme = "README.md"
@@ -26,6 +26,7 @@ Issues = "https://github.com/taito-hozumi/mika/issues"
 mika = "mika.cli:main"
 
 [project.optional-dependencies]
+setup = ["tomlkit>=0.13"]
 mcp = [
     "mcp>=2.3,<3",
 ]
@@ -62,7 +63,12 @@ include = [
     "/mika/db.py",
     "/mika/embeddings.py",
     "/mika/ingest.py",
+    "/mika/init_config.py",
+    "/mika/integrations.py",
     "/mika/mcp_server.py",
+    "/mika/model_catalog.py",
+    "/mika/model_fetch.py",
+    "/mika/onboarding.py",
     "/mika/onnx_backend.py",
     "/mika/recorder.py",
     "/mika/retention.py",
@@ -96,6 +102,7 @@ include = [
     "/menubar/Sources/MikaMenu/Panel.swift",
     "/menubar/Sources/MikaMenu/RecorderCard.swift",
     "/menubar/Sources/MikaMenu/SettingsView.swift",
+    "/menubar/Sources/MikaMenuCore/Candidates.swift",
     "/menubar/Sources/MikaMenuCore/MenuModel.swift",
     "/menubar/Sources/MikaMenuCore/ProcessRunner.swift",
     "/menubar/Sources/MikaMenuCore/Protocol.swift",
@@ -112,7 +119,12 @@ include = [
     "/mika/db.py",
     "/mika/embeddings.py",
     "/mika/ingest.py",
+    "/mika/init_config.py",
+    "/mika/integrations.py",
     "/mika/mcp_server.py",
+    "/mika/model_catalog.py",
+    "/mika/model_fetch.py",
+    "/mika/onboarding.py",
     "/mika/onnx_backend.py",
     "/mika/recorder.py",
     "/mika/retention.py",
@@ -151,6 +163,8 @@ include = [
     "/tests/test_config.py",
     "/tests/test_db.py",
     "/tests/test_ingest.py",
+    "/tests/test_init.py",
+    "/tests/test_model_fetch.py",
     "/tests/test_mcp.py",
     "/tests/test_onnx_backend.py",
     "/tests/test_packaging.py",

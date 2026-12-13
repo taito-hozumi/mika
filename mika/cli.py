@@ -211,13 +211,17 @@ def record(args: argparse.Namespace) -> int:
     return recorder.record(config, helper, options, build_worker=_build_worker)
 
 
-def setup() -> int:
-    config = load_config()
-    create_default_config(config.config_path)
+def initialize_storage(config: Config) -> None:
     mkdir_private(config.audio_dir)
     with db.open_db(config.db_path):
         pass
     _recover_interrupted_sessions(config)
+
+
+def setup() -> int:
+    config = load_config()
+    create_default_config(config.config_path)
+    initialize_storage(config)
     print(f"Config: {config.config_path}")
     print(f"DB:     {config.db_path}")
     print(f"Audio:  {config.audio_dir}")
@@ -448,7 +452,7 @@ def status() -> int:
     return 0
 
 
-def doctor() -> int:
+def doctor(*, probe_helper: bool = True) -> int:
     failed = False
 
     def report(level: str, message: str) -> None:
@@ -502,7 +506,7 @@ def doctor() -> int:
     if (search.embedding_model_path or search.reranker_model_path) and missing:
         report("NG", f"search extra missing ({', '.join(missing)})")
     _doctor_transcription(config, report)
-    if system == "Darwin":
+    if system == "Darwin" and probe_helper:
         _doctor_recording(config, report)
     if config.data_dir.is_dir():
         writable = os.access(config.data_dir, os.W_OK | os.X_OK)
@@ -690,10 +694,14 @@ def _doctor_recording(config: Config, report) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from mika import asr_backend, onboarding
+
+    asr_backend._block_hub_downloads()
     parser = argparse.ArgumentParser(prog="mika", description="Local voice memory")
     parser.add_argument("--version", action="version", version=f"mika {__version__}")
     commands = parser.add_subparsers(dest="command")
     help_text = {
+        "init": "plan or configure local voice memory",
         "setup": "initialize local configuration and storage",
         "tail": "show recent transcript segments",
         "list": "list recordings",
@@ -710,6 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         name: commands.add_parser(name, help=description, description=description)
         for name, description in help_text.items()
     }
+    onboarding.arguments(subparsers["init"])
     subparsers["show"].add_argument("recording_id", type=int, help="recording ID from 'mika list'")
     subparsers["mcp"].add_argument(
         "--db", type=Path, help="transcript database (defaults to the configured database)"
@@ -763,7 +772,24 @@ def main(argv: list[str] | None = None) -> int:
         choices=("sine", "silence"),
         help="test mode: generate a synthetic signal instead of opening audio devices",
     )
-    args = parser.parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    try:
+        args = parser.parse_args(arguments)
+    except SystemExit as exc:
+        if exc.code == 2 and arguments[:1] == ["init"] and "--json" in arguments:
+            print(
+                json.dumps(
+                    {
+                        "stage": "arguments",
+                        "error": "Invalid init arguments",
+                        "retry": "mika init --help",
+                    }
+                )
+            )
+            return 2
+        raise
+    if args.command == "init":
+        return onboarding.run(args)
     if args.command in ("record", "status") and args.mic_device is not None:
         if not args.mic_device.strip():
             subparsers[args.command].error("--mic-device requires a nonempty UID")

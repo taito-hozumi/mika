@@ -46,7 +46,7 @@ def setup_guidance(config: Config, reason: str) -> str:
         f"  1. Install the asr extra: {ASR_SYNC_COMMAND}\n"
         "     (add --extra search if you also use the local search models)\n"
         "  2. Download Qwen3-ASR-1.7B-8bit (MLX) and the Silero VAD ONNX file yourself; "
-        "Mika never downloads models.\n"
+        "Mika never downloads models during transcription. For guided setup run 'mika init'.\n"
         f"  3. Set the local paths in {config.config_path}:\n"
         '  [asr]\n  model_path = "/path/to/Qwen3-ASR-1.7B-8bit"\n'
         f"{vad}"

@@ -329,3 +329,58 @@ private let fallback =
     #expect(String(decoding: data, as: UTF8.self) == "ready\ndone\n")
   }
 }
+
+@Test @MainActor func cliSuggestionsAreDraftsUntilExplicitlySaved() async throws {
+  let fm = FileManager.default
+  let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? fm.removeItem(at: home) }
+  let app = home.appendingPathComponent("checkout/menubar/.build/Mika.app")
+  let file = home.appendingPathComponent("Library/Application Support/Mika/cli.json")
+  let hint = home.appendingPathComponent("テスト env/bin/mika")
+  let checkout = home.appendingPathComponent("checkout/.venv/bin/mika")
+  let tool = home.appendingPathComponent(".local/bin/mika")
+  let manifest = home.appendingPathComponent("checkout/menubar/Package.swift")
+  for path in [file, hint, checkout, tool, manifest] {
+    try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    try Data().write(to: path)
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+  }
+  func write(_ environment: [String: String], mode: Int = 0o600) throws {
+    try JSONSerialization.data(withJSONObject: ["cli": hint.path, "environment": environment])
+      .write(to: file)
+    try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path)
+  }
+  // uv tool links often point into a separate private environment.
+  try fm.removeItem(at: tool)
+  try fm.createSymbolicLink(at: tool, withDestinationURL: hint)
+  let overrides = ["MIKA_DATA_DIR": home.path]
+  try write(overrides)
+  let empty = Configuration(executable: "")
+  let list = empty.candidates(home: home, app: app)
+  #expect(list.map(\.executable) == [hint.path, checkout.path, tool.path])
+  let first = try #require(list.first)
+  #expect(first.overrides == overrides)
+  #expect(first.environment["HF_HUB_OFFLINE"] == "1")
+  #expect(first.environment["HF_HUB_DISABLE_TELEMETRY"] == "1")
+  #expect(Configuration(executable: "/missing").candidates(home: home, app: app).isEmpty)
+  let fake = Fake()
+  let model = MenuModel(configuration: empty, runner: fake, now: { 0 })
+  model.refresh(devices: true)
+  await Task.yield()
+  #expect(fake.calls.isEmpty)
+  model.configure(first)
+  for _ in 0..<100 where fake.calls.isEmpty { await Task.yield() }
+  #expect(fake.calls.first?.contains("--devices") == true)
+  #expect(fake.calls.first?.first == "status")
+  try write(["DYLD_INSERT_LIBRARIES": "/invalid"])
+  #expect(empty.candidates(home: home, app: app).first?.executable == checkout.path)
+  try write(["MIKA_CONFIG": "relative"])
+  #expect(empty.candidates(home: home, app: app).count == 2)
+  try write(overrides, mode: 0o644)
+  try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: checkout.path)
+  #expect(empty.candidates(home: home, app: app).map(\.executable) == [tool.path])
+  try fm.removeItem(at: file)
+  try fm.createSymbolicLink(at: file, withDestinationURL: checkout)
+  #expect(empty.candidates(home: home, app: app).count == 1)
+}

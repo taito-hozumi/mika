@@ -20,8 +20,7 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class Asr:
     # model is only a label (mika doctor shows it); model_path selects the pre-downloaded
-    # local MLX model directory. An empty path leaves transcription off. Mika never downloads
-    # models.
+    # local MLX model directory. An empty path leaves transcription off.
     model: str = "Qwen3-ASR-1.7B-8bit"
     model_path: str = ""
     # Empty means automatic language detection; otherwise a name such as "Japanese".
@@ -51,7 +50,7 @@ class Record:
 @dataclass(frozen=True)
 class Search:
     # Model names key stored vectors; the paths point to local ONNX model directories.
-    # An empty path keeps that stage off. Mika never downloads models.
+    # An empty path keeps that stage off.
     embedding_model: str = "ruri-v3-30m"
     embedding_model_path: str = ""
     reranker_model: str = "japanese-reranker-xsmall-v2"
@@ -213,8 +212,7 @@ def _convert_legacy_asr_model(asr: dict) -> bool:
     return True
 
 
-def load_config(environ: Mapping[str, str] | None = None) -> Config:
-    env = os.environ if environ is None else environ
+def config_paths(env: Mapping[str, str]) -> tuple[Path, Path]:
     home = Path(env["HOME"]) if env.get("HOME") else Path.home()
     xdg_config = _path(env.get("XDG_CONFIG_HOME") or str(home / ".config"), home)
     xdg_data = _path(env.get("XDG_DATA_HOME") or str(home / ".local/share"), home)
@@ -223,6 +221,12 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
     data_dir = base / "data" if base is not None else xdg_data / "mika"
     config_path = _path(env.get("MIKA_CONFIG") or str(config_path), home).absolute()
     data_dir = _path(env.get("MIKA_DATA_DIR") or str(data_dir), home).absolute()
+    return config_path, data_dir
+
+
+def load_config(environ: Mapping[str, str] | None = None) -> Config:
+    env = os.environ if environ is None else environ
+    config_path, _ = config_paths(env)
     try:
         with config_path.open("rb") as source:
             raw = tomllib.load(source)
@@ -233,6 +237,12 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
     except (OSError, ValueError) as exc:
         raise ConfigError(f"{config_path}: {exc}") from exc
 
+    return parse_config(raw, env)
+
+
+def parse_config(raw: dict, env: Mapping[str, str]) -> Config:
+    config_path, data_dir = config_paths(env)
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
     defaults = Config(config_path, data_dir)
     values = {"audio_retention_days": defaults.audio_retention_days}
     for section, schema in _SECTIONS.items():
@@ -306,11 +316,7 @@ _DEFAULT_COMMENTS = {
 }
 
 
-def create_default_config(path: Path) -> None:
-    """Publish a complete default TOML file if no configuration is present."""
-    if path.exists():
-        return
-    defaults = Config(path, path.parent)
+def default_toml(defaults: Config) -> str:
     lines = [f"audio_retention_days = {defaults.audio_retention_days}"]
     for section in _SECTIONS:
         lines.extend(("", f"[{section}]"))
@@ -318,10 +324,17 @@ def create_default_config(path: Path) -> None:
             if comment := _DEFAULT_COMMENTS.get(f"{section}.{key}"):
                 lines.append(f"# {comment}")
             lines.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
+    return "\n".join(lines) + "\n"
+
+
+def create_default_config(path: Path) -> None:
+    """Publish a complete default TOML file if no configuration is present."""
+    if path.exists():
+        return
     mkdir_private(path.parent)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as temp:
         os.fchmod(temp.fileno(), 0o600)
-        temp.write("\n".join(lines) + "\n")
+        temp.write(default_toml(Config(path, path.parent)))
         temp.flush()
         try:
             os.link(temp.name, path)

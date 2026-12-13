@@ -9,7 +9,18 @@ def test_build_targets_include_every_public_module():
     targets = config["tool"]["hatch"]["build"]["targets"]
     if (root / ".git").exists():
         tracked = subprocess.check_output(
-            ["git", "ls-files", "-z", "--", ":(glob)mika/*.py"], cwd=root, text=True
+            [
+                "git",
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ":(glob)mika/*.py",
+            ],
+            cwd=root,
+            text=True,
         )
         modules = {f"/{path}" for path in tracked.split("\0") if path}
     else:
@@ -70,9 +81,13 @@ def test_lock_keeps_heavy_ml_frameworks_out():
     packages = _lock_packages(root)
     forbidden = {"torch", "torchaudio", "transformers", "sentence-transformers", "silero-vad"}
     assert not forbidden & set(packages)
-    (project,) = packages["mika"]
+    metadata = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    assert metadata["name"] == "mika-voice-memory"
+    assert metadata["scripts"] == {"mika": "mika.cli:main"}
+    (project,) = packages[metadata["name"]]
     assert project.get("dependencies", []) == []
     extras = project["optional-dependencies"]
+    assert [d["name"] for d in extras["setup"]] == ["tomlkit"]
     asr = {dependency["name"] for dependency in extras["asr"]}
     assert asr == {"mlx-qwen3-asr", "numpy", "onnxruntime"}
     assert not forbidden & _closure(packages, sorted(asr))
@@ -86,7 +101,9 @@ def test_sdist_includes_every_test_file():
     include = set(config["tool"]["hatch"]["build"]["targets"]["sdist"]["include"])
     if (root / ".git").exists():
         tracked = subprocess.check_output(
-            ["git", "ls-files", "-z", "--", "tests"], cwd=root, text=True
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "tests"],
+            cwd=root,
+            text=True,
         )
         files = {f"/{path}" for path in tracked.split("\0") if path}
     else:

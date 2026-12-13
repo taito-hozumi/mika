@@ -13,9 +13,10 @@ public struct Configuration: Equatable, Sendable {
     var env = [
       "HOME": ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory(),
       "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+      "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
       "LANG": "en_US.UTF-8", "PYTHONUTF8": "1",
     ]
-    for key in ["MIKA_HOME", "MIKA_CONFIG", "MIKA_DATA_DIR", "MIKA_RECORDER"] {
+    for key in Self.keys {
       if let path = overrides[key], !path.isEmpty { env[key] = path }
     }
     return env

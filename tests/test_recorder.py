@@ -2404,3 +2404,60 @@ def test_managed_duplicate_or_wrong_ready(managed, helper, tmp_path, mismatch):
     events = [json.loads(line)["event"] for line in out.splitlines()]
     assert events.count("ready") == (0 if mismatch else 1)
     assert events[-1] == "capture_ended"
+
+
+def test_init_record_tail_and_mcp_share_recording_ids(helper, fake_asr, monkeypatch, capsys):
+    import anyio
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    from mika import asr_backend
+
+    model = Path(load_config().asr.model_path)
+    for name in (*asr_backend.ASR_REQUIRED_FILES, "model.safetensors"):
+        (model / name).touch()
+    monkeypatch.delenv("MIKA_ASR_MODEL_PATH")
+    monkeypatch.delenv("MIKA_VAD_ENABLED")
+    monkeypatch.setattr(asr_backend, "missing_modules", lambda names: [])
+    assert (
+        cli.main(
+            [
+                "init",
+                "--non-interactive",
+                "--profile",
+                "speech",
+                "--offline",
+                "--helper",
+                str(helper),
+                "--local",
+                f"asr={model}",
+                "--disable-vad",
+                "--apply",
+            ]
+        )
+        == 0
+    )
+    assert cli.main(["record", "--rotate-seconds", "1", "--duration", "0.2"]) == 0
+    capsys.readouterr()
+    assert cli.main(["tail"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2 and all(TEXT in line for line in lines)
+    ids = {int(line.split("[")[1].split()[0]) for line in lines}
+    assert cli.main(["init", "--print-mcp", "claude-desktop"]) == 0
+    server = json.loads(capsys.readouterr().out)["mcpServers"]["mika"]
+    server["env"]["HOME"] = os.environ["HOME"]
+
+    async def query():
+        with anyio.fail_after(20):
+            async with stdio_client(StdioServerParameters(**server), errlog=sys.__stderr__) as (
+                read,
+                write,
+            ):
+                async with ClientSession(read, write) as client:
+                    await client.initialize()
+                    result = await client.call_tool("search_recordings", {"query": "青いノート"})
+                    assert not result.is_error
+                    matches = result.structured_content["segments"]
+                    assert {item["recording_id"] for item in matches} == ids
+
+    anyio.run(query)

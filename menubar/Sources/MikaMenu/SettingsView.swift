@@ -9,6 +9,7 @@ struct SettingsView: View {
   let section: SettingsSection
   let back: () -> Void
   @State private var draft: Configuration
+  @State private var candidates: [Configuration] = []
   @State private var showPaths = false
   private let prefs = UserDefaults.standard
 
@@ -46,6 +47,7 @@ struct SettingsView: View {
           .padding(14)
         }
         .onAppear {
+          candidates = model.configuration.candidates()
           if section != .microphone { proxy.scrollTo(section, anchor: .top) }
         }
         .onChange(of: model.diagnostics) { _, result in
@@ -152,13 +154,25 @@ struct SettingsView: View {
   }
 
   private var valid: Bool {
-    draft.executable.hasPrefix("/")
-      && FileManager.default.isExecutableFile(atPath: draft.executable)
-      && draft.overrides.values.allSatisfy { $0.isEmpty || $0.hasPrefix("/") }
+    draft.valid
+      && (!candidates.contains { $0.executable == draft.executable } || draft.trustedCandidate)
   }
 
   @ViewBuilder private var environment: some View {
     Text("Mika CLI（.venv/bin/mika）").font(.callout.weight(.medium))
+    if !candidates.isEmpty {
+      Text("候補を選び、保存先を確認してから保存してください。").font(.caption)
+      ForEach(Array(candidates.enumerated()), id: \.offset) { index, candidate in
+        Button {
+          draft = candidate
+          showPaths = !candidate.overrides.isEmpty
+        } label: {
+          Text(candidate.executable).font(.caption.monospaced())
+            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+        }
+        .control("candidate.\(index)", "CLI 候補 \(index + 1) を選択 \(candidate.executable)")
+      }
+    }
     HStack {
       TextField("CLI の絶対パス", text: $draft.executable).control("path", "Mika CLI の絶対パス")
       Button("選択…") {
@@ -170,7 +184,7 @@ struct SettingsView: View {
       }.control("choose", "Mika CLI を選択")
     }
     DisclosureGroup("カスタム環境変数", isExpanded: $showPaths) {
-      ForEach(["MIKA_HOME", "MIKA_CONFIG", "MIKA_DATA_DIR", "MIKA_RECORDER"], id: \.self) { key in
+      ForEach(Configuration.keys, id: \.self) { key in
         VStack(alignment: .leading, spacing: 3) {
           Text(key).font(.caption.monospaced()).foregroundStyle(.secondary)
           TextField(

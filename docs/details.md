@@ -24,7 +24,7 @@ See [Known limitations](#known-limitations) before you rely on it.
 | --- | --- |
 | Local store, `setup`, `doctor`, `status`, `tail`, `list`, `show` | Works |
 | Recording the microphone and system audio with `mika record` and the Swift helper | Works |
-| Local speech recognition (Qwen3-ASR on MLX) and voice activity detection (Silero VAD) | Works with models you place yourself |
+| Local speech recognition (Qwen3-ASR on MLX) and voice activity detection (Silero VAD) | Works with approved downloads or local paths |
 | Transcription worker `mika worker` (always on, or `--once`) | Works |
 | Search over stdio MCP (full-text, optional local ONNX embeddings and reranking) | Works |
 | Import and search of Claude Code and Codex conversation logs | Works |
@@ -57,6 +57,21 @@ for Python 3.11 to 3.14. The first `uv run` in a checkout downloads the locked
 tools, so it needs network access or a prepared uv cache.
 
 ## Quick start
+
+For [guided installation](../README.md#quick-start), run `mika init`. For scripting, prepare the extras and helper first, then inspect the plan.
+
+```sh
+.venv/bin/mika init --plan --profile speech --fetch asr,vad --json
+.venv/bin/mika init --non-interactive --profile speech --fetch asr,vad \
+  --accept "asr@$ASR_DIGEST" --accept "vad@$VAD_DIGEST" --apply
+.venv/bin/mika init --non-interactive --profile storage --offline --apply
+```
+
+`--plan` neither writes files nor runs external commands or network requests. Resolve `blockers`, review sources and licenses, then set the variables above to the digest after @ in each `models[].accept`. Available IDs are `asr,vad,embedding,reranker`. Use `--local asr=/absolute/path` for local files of unverified origin. With `--disable-vad`, even silent chunks are transcribed.
+
+To change an existing value, supply `--replace vad.enabled` (or each listed key) and `--config-sha256` with the original digest. The original TOML is backed up beside the file. `--apply` also authorizes database initialization, migration and interrupted recording recovery. If storage fails after configuration is saved, retry with `mika setup`.
+
+### Manual setup
 
 ```sh
 git clone https://github.com/taito-hozumi/mika.git
@@ -107,8 +122,7 @@ local embedding model; see [Local search models](#local-search-models).
 
 ### Speech recognition models
 
-Mika transcribes with two local models and never downloads them. Fetch each one
-in advance yourself, check its license, and set its local path in `config.toml`.
+Use `mika init` to approve each download or check the licenses and set local paths manually.
 
 | Model | Role | Source | License | Setting |
 | --- | --- | --- | --- | --- |
@@ -496,7 +510,7 @@ For agents and other MCP clients:
 
 Vector search and reranking are optional. Without them, `search_recordings`
 uses full-text search only. Mika runs both models on your Mac with ONNX Runtime
-and never downloads models.
+and only downloads models with explicit approval in `mika init`.
 
 | Stage | Default model name | Setting for the local directory |
 | --- | --- | --- |

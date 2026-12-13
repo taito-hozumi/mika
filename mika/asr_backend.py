@@ -148,9 +148,12 @@ def _block_hub_downloads() -> None:
     """
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     constants = sys.modules.get("huggingface_hub.constants")
     if constants is not None and hasattr(constants, "HF_HUB_OFFLINE"):
         constants.HF_HUB_OFFLINE = True
+    if constants is not None and hasattr(constants, "HF_HUB_DISABLE_TELEMETRY"):
+        constants.HF_HUB_DISABLE_TELEMETRY = True
 
 
 def _import_numpy():

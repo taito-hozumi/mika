@@ -19,26 +19,26 @@
 
 ## クイックスタート
 
-[動作環境](docs/details.ja.md#動作環境)が整っていれば、**初期設定は最短 5 分**が目安です。ダウンロードやビルドには時間がかかる場合があります。音声認識モデル（約 2.5 GB）は別途用意します。
+**`pip install mika` は別プロジェクトです。** この CLI の配布名は `mika-voice-memory`、実行名と import 名は `mika` です。wheel には録音ヘルパーが含まれないため、録音には下の手順を使ってください。
+
+[動作環境](docs/details.ja.md#動作環境)が整った Mac で、最初の文字起こしまで **5 分が目標**です。初回のビルド、約 2.47 GB の転送、権限の確認にはさらに時間がかかることがあります。
 
 ```sh
 git clone https://github.com/taito-hozumi/mika.git
 cd mika
-uv sync --locked --extra mcp --extra asr        # 意味検索も使うなら --extra search を追加
-swift build -c release --package-path recorder  # 録音ヘルパーをビルド
-uv run mika doctor   # 動作環境・設定・モデル配置・録音の権限をチェック
-uv run mika setup    # 設定ファイル・DB・音声保存ディレクトリを作成
-uv run mika status   # 保存場所や待ち行列の件数を確認
+uv sync --locked --extra asr --extra mcp --extra setup
+.venv/bin/mika init
+.venv/bin/mika record --source mic --rotate-seconds 10
+# マイクを許可して「青いノート」と話し、Ctrl+C を一度押して完了を待つ
+.venv/bin/mika tail
 ```
 
-[音声認識モデルを配置](docs/details.ja.md#音声認識のモデルを配置する)し、[録音の権限](docs/details.ja.md#権限)を確認します。まずはマイクで「青いノートの準備ができた」と話し、Ctrl+C で止めて文字起こしの完了を待ちます。
+`mika init` では `speech` を選び、必要なら録音ヘルパーのビルドを許可します。ASR と VAD は手元の絶対パスか `fetch` を選び、検索モデルは Enter で見送れます。取得元・ライセンス・容量を確認して個別に同意したモデルだけを取得します。配布先には IP アドレスと要求ファイルが伝わります。通常の録音・認識・検索では通信しません。
 
-```sh
-uv run mika record --rotate-seconds 10
-uv run mika tail
-```
-
-両方の音声を録るには `uv run mika record --system` を使います。[MCP クライアントを接続](docs/details.ja.md#mcp-で-aiclaude-などから検索する)して「青いノートの話をしたのはいつ？」と聞いてみてください。
+- 文字が出なければ `.venv/bin/mika status` で待機・失敗件数を確認し、必要なら `.venv/bin/mika worker --once` を実行します。[録音の権限](docs/details.ja.md#権限)も確認してください。
+- 録音だけなら `init --profile record` と `record --no-transcribe`、保存先だけなら `init --profile storage --offline`。検索モデルを使う場合は同期時に `--extra search` を追加し、既存データには `mika index` を実行します。再同期時も必要な extra をすべて指定してください。
+- [手動配置](docs/details.ja.md#音声認識のモデルを配置する)と `mika setup` も使えます。既存設定の編集には `setup` extra が必要です。
+- AI クライアントが検索結果を外部送信する可能性があります。`.venv/bin/mika init --print-mcp codex` は登録コマンドを表示します。`claude-code` と `claude-desktop` にも対応し、クライアントの設定は変更しません。[接続ガイド](docs/details.ja.md#mcp-で-aiclaude-などから検索する)
 
 <a name="現在のステータスv010開発者プレビュー"></a>
 
@@ -50,14 +50,14 @@ uv run mika tail
 | --- | --- |
 | ローカル保存先・CLI（`setup` / `doctor` / `status` / `tail` / `list` / `show`） | 動作します |
 | `mika record` と Swift 製の録音ヘルパーによる、マイクとシステム音声の録音 | 動作します |
-| ローカルの音声認識（MLX 版 Qwen3-ASR）と発話検出（Silero VAD） | 動作します（モデルは利用者が配置） |
+| ローカルの音声認識（MLX 版 Qwen3-ASR）と発話検出（Silero VAD） | 動作します（個別同意で取得、または手動配置） |
 | 文字起こしワーカー `mika worker`（常駐、または `--once`） | 動作します |
 | stdio MCP 経由の検索（全文検索＋任意のローカル ONNX 意味検索・再ランク） | 動作します |
 | Claude Code / Codex の会話ログ取り込み・検索 | 動作します |
 | メニューバーから録音を開始・停止 | 動作します（ソースからビルド） |
 | Mac 2 台での連携録音 | 未実装 |
 
-CLI と録音ヘルパーのセットアップ後、リポジトリ直下で `./menubar/scripts/package-app.sh --dmg` を実行すると、`menubar/.build/` にアドホック署名の `Mika.app` と `Mika-0.2.0.dmg` ができます。アプリの設定で、このリポジトリの `.venv/bin/mika` を選択してください。
+CLI と録音ヘルパーのセットアップ後、リポジトリ直下で `./menubar/scripts/package-app.sh --dmg` を実行すると、`menubar/.build/` にアドホック署名の `Mika.app` と `Mika-0.2.0.dmg` ができます。`mika init --write-cli` でこの環境を候補にできます。アプリの詳細設定で CLI 候補を選び、保存先を確認して「保存して状態を確認」を押します。保存済みの設定が自動で切り替わることはありません。
 
 ## 詳細ガイド
 
