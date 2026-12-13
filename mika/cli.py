@@ -173,6 +173,10 @@ def record(args: argparse.Namespace) -> int:
     from mika import recorder
 
     config = load_config()
+    source = args.source or ("both" if args.system else config.record.source)
+    if source == "system" and args.mic_device is not None:
+        print("mika record: --mic-device requires mic or both", file=sys.stderr)
+        return 2
     if problem := recorder.platform_problem():
         print(f"mika: {problem}.", file=sys.stderr)
         return 1
@@ -184,13 +188,24 @@ def record(args: argparse.Namespace) -> int:
     if helper is None:
         print(f"mika: {recorder.helper_missing_message()}", file=sys.stderr)
         return 1
-    source = args.source or ("both" if args.system else config.record.source)
+    if args.managed:
+        # Do not create a store in an unconfigured Finder environment.
+        with db.open_db(config.db_path, read_only=True):
+            pass
+        if source != "system":
+            devices = recorder.probe_devices(helper, args.mic_device)
+            mic = devices and devices["mic"]
+            if not mic or (args.mic_device and mic["uid"] != args.mic_device):
+                print("mika: no matching microphone or unsupported recorder", file=sys.stderr)
+                return 1
     options = recorder.RecordOptions(
         source=source,
         rotate_seconds=args.rotate_seconds or config.record.rotate_seconds,
         transcribe=config.record.transcribe if args.transcribe is None else args.transcribe,
         duration=args.duration,
         synthetic=args.synthetic,
+        managed=args.managed,
+        mic_device=args.mic_device,
     )
     return recorder.record(config, helper, options, build_worker=_build_worker)
 
@@ -330,6 +345,88 @@ def _index_locked(config: Config) -> int:
     print(f"Segments that could not be embedded: {len(failures)}")
     print(f"Vector snapshot: {'written' if snapshot is not None else 'not written'}")
     return 1 if failures else 0
+
+
+def _status_json(args: argparse.Namespace) -> int:
+    from mika import recorder
+
+    config = load_config()
+    warnings = []
+    recording = dict(
+        state="unknown", is_recording=None, source=None, session_id=None, ready_at=None
+    )
+    counts = db.Status(0, 0, 0, 0, ())
+    try:
+        config.db_path.stat()
+    except FileNotFoundError:
+        if broken_link(config.db_path):
+            raise OSError("broken database path") from None
+        setup_state = "missing"
+    else:
+        setup_state = "ready"
+        with db.open_db(config.db_path, read_only=True) as conn:
+            conn.execute("BEGIN")
+            counts = db.get_status(conn, 5 if args.recent is None else args.recent)
+            if counts.active_sessions == 0:
+                recording.update(state="idle", is_recording=False)
+            elif counts.active_sessions == 1:
+                session_id, started_at = conn.execute(
+                    "SELECT id, started_at FROM sessions WHERE ended_at IS NULL"
+                ).fetchone()
+                live = recorder.read_live(config, db.store_id(conn), session_id, started_at)
+                if live is not None:
+                    warnings.extend(live.pop("warnings"))
+                    recording.update(live)
+        if recording["state"] == "unknown":
+            warnings.append(
+                dict(
+                    code="session_unverified",
+                    track=None,
+                    message="Open session unverified. Run mika doctor.",
+                )
+            )
+
+    devices = None
+    if args.devices:
+        try:
+            helper = recorder.find_helper(config)
+        except recorder.RecorderError:
+            helper = None
+        if helper:
+            devices = recorder.probe_devices(helper, args.mic_device)
+        if not devices:
+            warnings.append(
+                dict(
+                    code="devices_unavailable",
+                    track=None,
+                    message="Cannot list microphones. Check the recorder build.",
+                )
+            )
+        elif not devices["mic"]:
+            warnings.append(dict(code="no_mic", track="mic", message="No microphone available."))
+
+    keys = ("id", "recording_id", "absolute_start", "text")
+    result = dict(
+        schema_version=1,
+        setup=setup_state,
+        config_dir=str(config.config_path.parent),
+        transcribe=config.record.transcribe,
+        recording=recording,
+        active_sessions=counts.active_sessions,
+        pending_chunks=counts.pending_chunks,
+        processing_chunks=counts.processing_chunks,
+        failed_chunks=counts.failed_chunks,
+        recent_segments=[{key: row[key] for key in keys} for row in counts.recent_segments],
+        devices=devices,
+        warnings=warnings,
+    )
+    try:
+        line = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        sys.stdout.buffer.write((line + "\n").encode("utf-8"))
+    except (ValueError, TypeError):
+        print("mika: invalid status data", file=sys.stderr)
+        return 1
+    return 0
 
 
 def status() -> int:
@@ -611,7 +708,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="put failed chunks back into the queue first, so they are transcribed again",
     )
+    query = subparsers["status"]
+    query.add_argument("--json", action="store_true", help="emit one versioned JSON snapshot")
+    query.add_argument("--recent", type=int, choices=range(6))
+    query.add_argument("--devices", action="store_true", help="also query microphone candidates")
     rec = subparsers["record"]
+    for command in (query, rec):
+        command.add_argument("--mic-device", metavar="UID", help="preferred microphone UID")
+    rec.add_argument("--managed", action="store_true", help="JSONL events, stop on stdin EOF")
     rec.add_argument(
         "--source",
         choices=("mic", "system", "both"),
@@ -646,12 +750,24 @@ def main(argv: list[str] | None = None) -> int:
         help="test mode: generate a synthetic signal instead of opening audio devices",
     )
     args = parser.parse_args(argv)
+    if args.command in ("record", "status") and args.mic_device is not None:
+        if not args.mic_device.strip():
+            subparsers[args.command].error("--mic-device requires a nonempty UID")
+        if args.command == "record" and args.source == "system":
+            rec.error("--mic-device requires mic or both")
+    if args.command == "status":
+        if args.mic_device and not args.devices:
+            query.error("--mic-device requires --devices")
+        if (args.recent is not None or args.devices) and not args.json:
+            query.error("--recent and --devices require --json")
     if args.command == "record" and args.system and args.source not in (None, "both"):
         subparsers["record"].error("--system records both sources; drop --source or use both")
     if args.command is None:
         parser.print_help()
         return 0
     try:
+        if args.command == "status" and args.json:
+            return _status_json(args)
         if args.command == "show":
             return show(args.recording_id)
         if args.command == "worker":

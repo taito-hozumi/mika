@@ -2123,3 +2123,245 @@ def test_a_stop_during_a_registration_round_applies_to_the_next_file(monkeypatch
         os.close(lock)
     short = recorder.LATE_BUSY_TIMEOUT_SECONDS
     assert calls == [("000001.wav", None), ("000002.wav", short), ("000003.wav", short)]
+
+
+@pytest.fixture
+def managed(helper):
+    with db.open_db(load_config().db_path):
+        pass
+    probe = """
+    if args[:1] == ["devices"]:
+        uid = args[-1] if len(args) == 3 else "auto"
+        mic = dict(uid=uid, name="Fake", transport="bltn", reason="default", message="Fake")
+        emit(dict(event="devices", inputs=[], mic=mic))
+        return 0
+"""
+    helper.write_text(
+        helper.read_text().replace("    args = sys.argv[1:]", "    args = sys.argv[1:]\n" + probe)
+    )
+    return [
+        sys.executable,
+        "-m",
+        "mika",
+        "record",
+        "--managed",
+        "--helper",
+        str(helper),
+        "--no-transcribe",
+    ]
+
+
+@pytest.mark.parametrize("source", ["mic", "both"])
+def test_managed_parent_eof_tail_and_live_status(managed, source, tmp_path, capsys):
+    args = managed + ["--source", source, "--duration", "8"]
+    if source == "both":
+        args += ["--mic-device", "test uid"]
+    env = _subprocess_env(
+        tmp_path,
+        FAKE_RECORDER_MODE="warning",
+        FAKE_RECORDER_LOG=str(tmp_path / "args"),
+        FAKE_RECORDER_SEGMENTS="0",
+    )
+    with subprocess.Popen(
+        args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        try:
+            _wait_for(tmp_path / "ready")
+            events = [json.loads(child.stdout.readline()) for _ in range(3)]
+            assert [e["event"] for e in events] == ["starting", "ready", "warning"]
+            assert all(e["v"] == 1 for e in events)
+            assert events[1]["source"] == source and events[2]["code"] == "silent"
+            assert cli.main(["status", "--json"]) == 0
+            state = json.loads(capsys.readouterr().out)["recording"]
+            assert state == dict(
+                state="recording",
+                is_recording=True,
+                source=source,
+                ready_at=events[1]["ready_at"],
+                session_id=events[0]["session_id"],
+            )
+            argv = json.loads((tmp_path / "args").read_text())
+            if source == "both":
+                assert argv[argv.index("--mic-device") + 1] == "test uid"
+            else:
+                assert "--mic-device" not in argv
+        finally:
+            out, err = child.communicate(timeout=8)
+        assert child.returncode == 0, err
+        assert json.loads(out) == dict(v=1, event="capture_ended", session_id=state["session_id"])
+    assert [(t, d) for t, _, d in recordings()] == (
+        [("mic", 0.5)] if source == "mic" else [("mic", 0.5), ("system", 0.5)]
+    )
+    assert not list((load_config().data_dir / "run").iterdir())
+
+
+def test_managed_crashed_owner_does_not_leave_helper(managed, tmp_path):
+    # A separate process owns both ends visible to the UI. Killing it also breaks stdout.
+    owner = """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen(sys.argv[1:],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE)
+child.stdout.readline()
+child.stdout.readline()
+Path('capturing').touch()
+time.sleep(60)
+"""
+    pid = tmp_path / "pid"
+    env = _subprocess_env(tmp_path, FAKE_RECORDER_PID=str(pid), FAKE_RECORDER_SEGMENTS="0")
+    with subprocess.Popen([sys.executable, "-c", owner, *managed], env=env, cwd=tmp_path) as parent:
+        try:
+            _wait_for(tmp_path / "capturing")
+        finally:
+            parent.kill()
+            parent.wait()
+    deadline = time.monotonic() + 10
+    while rows("SELECT id FROM sessions WHERE ended_at IS NULL"):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+    assert [d for _, _, d in recordings()] == [0.5]
+
+
+@pytest.mark.parametrize("mode,code", [("ready_after_eof", 0), ("crash", 1)])
+def test_managed_cancel_or_failure(managed, tmp_path, mode, code):
+    env = _subprocess_env(
+        tmp_path,
+        FAKE_RECORDER_MODE=mode,
+        FAKE_RECORDER_SEGMENTS="0",
+        FAKE_RECORDER_PID=str(tmp_path / "pid"),
+    )
+    with subprocess.Popen(
+        managed, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        _wait_for(tmp_path / "pid")
+        out, err = child.communicate(timeout=8)
+    assert child.returncode == code, err
+    events = [json.loads(line)["event"] for line in out.splitlines()]
+    assert events[0] == "starting" and events[-1] == "capture_ended"
+    if code == 0:
+        assert "ready" not in events
+    assert len(recordings()) == 1 and not rows("SELECT id FROM sessions WHERE ended_at IS NULL")
+
+
+def test_managed_private_run_required_normal_cli_still_saves(managed, tmp_path, helper):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (load_config().data_dir / "run").symlink_to(outside)
+    with subprocess.Popen(
+        [*managed, "--duration", "0.1"],
+        env=_subprocess_env(tmp_path, FAKE_RECORDER_LOG=str(tmp_path / "argv.json")),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        assert child.wait(timeout=8) == 1
+        assert b"could not publish" in child.stderr.read()
+        assert not child.stdout.read()
+    assert not rows("SELECT id FROM sessions")
+    assert not (tmp_path / "argv.json").exists()
+    assert (
+        cli.main(["record", "--helper", str(helper), "--duration", "0.1", "--no-transcribe"]) == 0
+    )
+    assert recordings() and not list(outside.iterdir())
+
+
+def test_live_requires_matching_locked_intact_inode(managed, capsys):
+    config = load_config()
+    with db.open_db(config.db_path) as conn, conn:
+        store = db.store_id(conn)
+        session_id = db.create_session(conn, 10)
+    session = recorder._Session(config, session_id, config.audio_dir, 10, expect=(store, 10))
+
+    def read():
+        return recorder.read_live(config, store, session_id, 10)
+
+    with recorder.ExitStack() as stack:
+        live = recorder._Live(session, "mic", stack)
+        path = next((config.data_dir / "run").iterdir())
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        assert read()["state"] == "starting"
+        assert recorder.read_live(config, "other", session_id, 10) is None
+        assert recorder.read_live(config, store, session_id, 11) is None
+        live.data.update(state="stopping")
+        live.write()
+        assert read()["state"] == "stopping"
+        with db.open_db(config.db_path) as conn, conn:
+            db.create_session(conn, 11)
+        assert cli.main(["status", "--json"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["active_sessions"] == 2 and result["recording"]["state"] == "unknown"
+        record = path.read_bytes()
+        os.pwrite(live.fd, b"bad", 0)
+        assert read() is None
+        path.unlink()
+        path.write_bytes(record)
+        path.chmod(0o600)
+        assert read() is None
+    assert path.read_bytes() == record and read() is None
+
+
+def test_managed_early_stop_with_tail_left_for_worker(managed, tmp_path):
+    command = [
+        sys.executable,
+        "-c",
+        """
+import sys
+from mika import cli, recorder
+from mika.transcription import TranscriptionWorker
+cli._build_worker = lambda config: TranscriptionWorker(config, load_asr=lambda _: None)
+recorder.platform_problem = lambda: None
+sys.exit(cli.main(sys.argv[1:]))
+""",
+        *managed[3:-1],
+        "--transcribe",
+    ]
+    env = _subprocess_env(
+        tmp_path,
+        FAKE_RECORDER_MODE="ready_after_eof",
+        FAKE_RECORDER_PID=str(tmp_path / "pid"),
+        FAKE_RECORDER_SEGMENTS="0",
+    )
+    with subprocess.Popen(
+        command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        _wait_for(tmp_path / "pid")
+        out, err = child.communicate(timeout=8)
+    assert child.returncode == 3, err
+    assert [json.loads(line)["event"] for line in out.splitlines()] == ["starting", "capture_ended"]
+    assert rows("SELECT state FROM chunks") == [("pending",)]
+
+
+@pytest.mark.parametrize("mode", ["old", "missing", "different"])
+def test_managed_refuses_unverified_microphone(helper, monkeypatch, mode):
+    with db.open_db(load_config().db_path):
+        pass
+    if mode != "old":
+        mic = None if mode == "missing" else {"uid": "B"}
+        monkeypatch.setattr(recorder, "probe_devices", lambda *args: {"mic": mic})
+    assert cli.main(["record", "--managed", "--helper", str(helper), "--mic-device", "A"]) == 1
+    assert not rows("SELECT id FROM sessions")
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_managed_duplicate_or_wrong_ready(managed, helper, tmp_path, mismatch):
+    ready = 'emit({"event": "ready", "version": version, "tracks": tracks, "synthetic": False})'
+    repeated = ready + "\n    " + ready
+    if mismatch:
+        repeated = repeated.replace('"tracks": tracks', '"tracks": ["system"]')
+    helper.write_text(helper.read_text().replace(ready, repeated))
+    with subprocess.Popen(
+        [*managed, "--duration", "0.2"],
+        env=_subprocess_env(tmp_path),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        child.wait(timeout=8)
+        out = child.stdout.read()
+    assert child.returncode == int(mismatch)
+    events = [json.loads(line)["event"] for line in out.splitlines()]
+    assert events.count("ready") == (0 if mismatch else 1)
+    assert events[-1] == "capture_ended"
