@@ -15,7 +15,7 @@ from pathlib import Path
 
 BINARY = Path(__file__).resolve().parents[1] / ".build/release/mika-recorder"
 TRACKS = ["mic", "system"]
-READY = {"event": "ready", "version": "0.1.0", "tracks": TRACKS, "synthetic": True}
+READY = {"event": "ready", "version": "0.2.0", "tracks": TRACKS, "synthetic": True}
 STOPPED = {"event": "stopped"}
 
 

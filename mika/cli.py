@@ -6,6 +6,7 @@ import math
 import os
 import platform
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import closing
@@ -511,6 +512,19 @@ def doctor() -> int:
         )
         from mika.recorder import audio_dir_problem
         from mika.retention import unknown_session_dirs
+
+        run = config.data_dir / "run"
+        try:
+            info = run.lstat()
+        except FileNotFoundError:
+            pass  # Created on the first managed recording.
+        except OSError as exc:
+            report("NG", f"Run directory: {exc}")
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                report("NG", f"Run directory must be a directory, not a symlink or file: {run}")
+            elif info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                report("NG", f"Run directory must be owned by you with permissions 0700: {run}")
 
         if problem := audio_dir_problem(config):
             report("NG", f"Audio directory: {problem}")

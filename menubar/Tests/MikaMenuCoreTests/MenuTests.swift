@@ -210,10 +210,18 @@ private let fallback =
   @Test func preferredFallbackStopsAndFailureClearsPreview() async throws {
     let f = Fake()
     try await f.open()
-    f.model.preference = "a"
+    f.model.preference = "missing"
+    try await wait { f.model.devices?.mic != nil }
+    #expect(f.model.preferredMicUnavailable)
+    f.reply = idle.replacingOccurrences(of: "\"a\"", with: "\"-a\"")
+    f.model.preference = "-a"
     f.model.start()
     try await wait { f.exit != nil }
-    #expect(f.commands[0].suffix(2) == ["--mic-device", "a"])
+    #expect(!f.model.preferredMicUnavailable)
+    #expect(f.calls.contains { $0.first == "status" && $0.contains("--mic-device=-a") })
+    #expect(f.commands[0].last == "--mic-device=-a")
+    f.model.preference = ""
+    #expect(f.model.preference == "-a")
     f.emit?(Data((started + fallback).utf8))
     #expect(f.model.phase == .stopping && f.model.warning != nil)
     f.reply = "not a status"

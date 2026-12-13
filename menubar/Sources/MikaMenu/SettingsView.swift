@@ -95,7 +95,9 @@ struct SettingsView: View {
     Text("自動では内蔵・有線を優先し、AirPods と iPhone の連係マイクを除外します。")
       .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     Divider()
-    if let mic = model.devices?.mic {
+    if model.preferredMicUnavailable {
+      Text("指定マイク未接続").font(.callout).foregroundStyle(.orange)
+    } else if let mic = model.devices?.mic {
       HStack {
         Text("開始候補").foregroundStyle(.secondary).fixedSize()
         Spacer()
@@ -162,6 +164,8 @@ struct SettingsView: View {
       Button("選択…") {
         let panel = NSOpenPanel()
         panel.showsHiddenFiles = true
+        panel.canChooseDirectories = false
+        NSApp.activate()
         if panel.runModal() == .OK, let path = panel.url?.path { draft.executable = path }
       }.control("choose", "Mika CLI を選択")
     }

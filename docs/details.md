@@ -6,7 +6,7 @@ Mika is a local voice memory for Apple Silicon Macs, built to minimize the daily
 friction of taking meeting notes, trying to remember what was said, and feeding
 that context back into an AI assistant. It records your microphone and system
 audio, transcribes it on your Mac, and lets you or an MCP client (such as
-Claude) search what was said. In version 0.1.0 you record from the command line.
+Claude) search what was said. Record from the menu bar or the command line.
 
 Mika itself is designed to run entirely on your Mac with no API keys and no
 network calls at runtime. That said, given current speech-recognition trade-offs,
@@ -17,10 +17,7 @@ wire in your own transcription backend.
 
 ## Status
 
-Version 0.1.0 is an early developer preview. Mika records from the command line
-and transcribes on your Mac with models you download in advance yourself. There
-is no menu bar app in this repository yet; the author already uses a menu bar
-version day to day and plans to split it out and release it in the next update.
+Version 0.2.0 is a developer preview. Transcription uses models you download in advance.
 See [Known limitations](#known-limitations) before you rely on it.
 
 | Area | Status |
@@ -31,8 +28,10 @@ See [Known limitations](#known-limitations) before you rely on it.
 | Transcription worker `mika worker` (always on, or `--once`) | Works |
 | Search over stdio MCP (full-text, optional local ONNX embeddings and reranking) | Works |
 | Import and search of Claude Code and Codex conversation logs | Works |
-| Always-on recording from a menu bar app | Not yet |
+| Start and stop recording from the menu bar | Works (build from source) |
 | Recording across two Macs | Not yet |
+
+After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.2.0.dmg` in `menubar/.build/`. Select this checkout’s `.venv/bin/mika` in the app settings.
 
 The [roadmap](roadmap.md) (in Japanese) has the details.
 

@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import RecorderSupport
 
-let version = "0.1.0"
+let version = "0.2.0"
 let sampleRate = 16_000
 
 enum Track: String {

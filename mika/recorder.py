@@ -1166,7 +1166,22 @@ class _Live:
     def __init__(self, session: _Session, source: Source, stack: ExitStack):
         directory = stack.enter_context(_run_dir(session.config, create=True))
         name = f"{session.session_id}.state"
-        self.fd = _create_locked(name, directory)
+        try:
+            self.fd = _create_locked(name, directory)
+        except FileExistsError:
+            # A restored database can reuse the ID of a crashed writer.
+            stale = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            try:
+                info = os.fstat(stale)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    raise
+                fcntl.flock(stale, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not _same_file(stale, name, directory):
+                    raise
+                os.unlink(name, dir_fd=directory)
+            finally:
+                os.close(stale)
+            self.fd = _create_locked(name, directory)
         stack.callback(os.close, self.fd)
 
         def remove():

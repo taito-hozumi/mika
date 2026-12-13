@@ -35,14 +35,19 @@ struct Duck {
   public private(set) var quitting = false
   public private(set) var visible = false
   public var selected: Source = .mic
-  public var preference = "" {
-    didSet {
-      if preference != oldValue {
-        devices = nil
-        invalidate()
-        refresh(devices: true)
-      }
+  private var preferredUID = ""
+  public var preference: String {
+    get { preferredUID }
+    set {
+      guard canQuit, newValue != preferredUID else { return }
+      preferredUID = newValue
+      devices = nil
+      invalidate()
+      refresh(devices: true)
     }
+  }
+  public var preferredMicUnavailable: Bool {
+    !preference.isEmpty && devices?.mic?.uid != preference
   }
   public var hidePreview = false {
     didSet {
@@ -146,7 +151,7 @@ struct Duck {
 
   private var quiet: Bool {
     !hasProblem && status?.pendingChunks == 0 && status?.processingChunks == 0
-      && devices?.mic != nil && (preference.isEmpty || preference == devices?.mic?.uid)
+      && devices?.mic != nil && !preferredMicUnavailable
   }
 
   private func checkDuck(verified: Bool) {
@@ -169,7 +174,7 @@ struct Duck {
   }
 
   private func microphoneArgs() -> [String] {
-    preference.isEmpty ? [] : ["--mic-device", preference]
+    preference.isEmpty ? [] : ["--mic-device=" + preference]
   }
 
   // Coalesce panel, wake and timer requests. A start always queues its own fresh probe.

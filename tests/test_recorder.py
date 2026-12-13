@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -848,7 +849,7 @@ def test_helper_version_and_segment_tracks_are_checked(helper, monkeypatch, caps
     monkeypatch.setenv("FAKE_RECORDER_VERSION", "0.0.9")
     args = ["record", "--helper", str(helper), "--duration", "0.1", "--no-transcribe"]
     assert cli.main(args) == 0
-    assert "reports version '0.0.9', but this Mika expects 0.1.0" in capsys.readouterr().err
+    assert "reports version '0.0.9', but this Mika expects 0.2.0" in capsys.readouterr().err
     monkeypatch.delenv("FAKE_RECORDER_VERSION")
     monkeypatch.setenv("FAKE_RECORDER_MODE", "wrong_track")
     assert cli.main(args) == 1
@@ -2155,7 +2156,7 @@ def managed(helper):
 def test_managed_parent_eof_tail_and_live_status(managed, source, tmp_path, capsys):
     args = managed + ["--source", source, "--duration", "8"]
     if source == "both":
-        args += ["--mic-device", "test uid"]
+        args += ["--mic-device=-test uid"]
     env = _subprocess_env(
         tmp_path,
         FAKE_RECORDER_MODE="warning",
@@ -2182,7 +2183,7 @@ def test_managed_parent_eof_tail_and_live_status(managed, source, tmp_path, caps
             )
             argv = json.loads((tmp_path / "args").read_text())
             if source == "both":
-                assert argv[argv.index("--mic-device") + 1] == "test uid"
+                assert argv[argv.index("--mic-device") + 1] == "-test uid"
             else:
                 assert "--mic-device" not in argv
         finally:
@@ -2243,6 +2244,44 @@ def test_managed_cancel_or_failure(managed, tmp_path, mode, code):
     if code == 0:
         assert "ready" not in events
     assert len(recordings()) == 1 and not rows("SELECT id FROM sessions WHERE ended_at IS NULL")
+
+
+@pytest.mark.parametrize("kind", ["stale", "locked", "symlink", "fifo"])
+def test_managed_reclaims_only_stale_state(managed, tmp_path, kind):
+    run = load_config().data_dir / "run"
+    run.mkdir(mode=0o700)
+    state = run / "1.state"
+    target = tmp_path / "target"
+    target.write_text("untouched")
+    if kind == "symlink":
+        state.symlink_to(target)
+    elif kind == "fifo":
+        os.mkfifo(state)
+    else:
+        state.write_text("stale")
+    original = state.lstat()
+    with state.open() if kind == "locked" else nullcontext() as lock:
+        if kind == "locked":
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with subprocess.Popen(
+            [*managed, "--duration", "0.1"],
+            env=_subprocess_env(tmp_path),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as child:
+            code = child.wait(timeout=8)
+            if kind == "stale":
+                assert code == 0, child.stderr.read()
+                events = [json.loads(line) for line in child.stdout]
+                assert events[0]["session_id"] == 1 and events[1]["event"] == "ready"
+                assert not state.exists()
+            else:
+                assert code == 1 and b"could not publish" in child.stderr.read()
+                assert not child.stdout.read()
+                assert os.path.samestat(original, state.lstat())
+                assert target.read_text() == "untouched"
+                assert not rows("SELECT id FROM sessions")
 
 
 def test_managed_private_run_required_normal_cli_still_saves(managed, tmp_path, helper):

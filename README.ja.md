@@ -40,7 +40,9 @@ uv run mika tail
 
 両方の音声を録るには `uv run mika record --system` を使います。[MCP クライアントを接続](docs/details.ja.md#mcp-で-aiclaude-などから検索する)して「青いノートの話をしたのはいつ？」と聞いてみてください。
 
-## 現在のステータス（v0.1.0・開発者プレビュー）
+<a name="現在のステータスv010開発者プレビュー"></a>
+
+## 現在のステータス（v0.2.0・開発者プレビュー）
 
 [ロードマップ](docs/roadmap.md)
 
@@ -52,8 +54,10 @@ uv run mika tail
 | 文字起こしワーカー `mika worker`（常駐、または `--once`） | 動作します |
 | stdio MCP 経由の検索（全文検索＋任意のローカル ONNX 意味検索・再ランク） | 動作します |
 | Claude Code / Codex の会話ログ取り込み・検索 | 動作します |
-| メニューバーに常駐する録音アプリ | 未実装 |
+| メニューバーから録音を開始・停止 | 動作します（ソースからビルド） |
 | Mac 2 台での連携録音 | 未実装 |
+
+CLI と録音ヘルパーのセットアップ後、リポジトリ直下で `./menubar/scripts/package-app.sh --dmg` を実行すると、`menubar/.build/` にアドホック署名の `Mika.app` と `Mika-0.2.0.dmg` ができます。アプリの設定で、このリポジトリの `.venv/bin/mika` を選択してください。
 
 ## 詳細ガイド
 

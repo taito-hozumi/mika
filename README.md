@@ -42,7 +42,7 @@ Use `uv run mika record --system` for both tracks. [Connect an MCP client](docs/
 
 ## Status
 
-v0.1.0 · CLI developer preview · [Roadmap](docs/roadmap.md) (Japanese)
+v0.2.0 · Developer preview · [Roadmap](docs/roadmap.md) (Japanese)
 
 | Area | Status |
 | --- | --- |
@@ -52,8 +52,10 @@ v0.1.0 · CLI developer preview · [Roadmap](docs/roadmap.md) (Japanese)
 | Transcription worker `mika worker` (always on, or `--once`) | Works |
 | Search over stdio MCP (full-text, optional local ONNX embeddings and reranking) | Works |
 | Import and search of Claude Code and Codex conversation logs | Works |
-| Always-on recording from a menu bar app | Not yet |
+| Start and stop recording from the menu bar | Works (build from source) |
 | Recording across two Macs | Not yet |
+
+After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.2.0.dmg` in `menubar/.build/`. Select this checkout’s `.venv/bin/mika` in the app settings.
 
 ## Full guide
 

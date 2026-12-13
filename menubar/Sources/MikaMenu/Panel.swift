@@ -120,20 +120,22 @@ struct Panel: View {
 
   private var statusRow: some View {
     HStack(spacing: 5) {
-      let mic = model.devices?.mic?.name ?? "マイク候補なし"
+      let missing = model.preferredMicUnavailable
+      let mic = missing ? "指定マイク未接続" : (model.devices?.mic?.name ?? "マイク候補なし")
+      let detail = missing ? mic : "開始候補 " + mic
       let external = model.phase == .idle && model.status?.recording.source != nil
       Button {
         open(.microphone)
       } label: {
         HStack(spacing: 5) {
           Image(systemName: "mic.fill").frame(width: 15)
-          Text(external || model.warning != nil ? "候補 " + mic : mic)
+          Text(!missing && (external || model.warning != nil) ? "候補 " + mic : mic)
             .lineLimit(1).truncationMode(.middle)
           Image(systemName: "chevron.right").font(.system(size: 9, weight: .medium))
           Spacer(minLength: 0)
         }.contentShape(Rectangle())
       }
-      .buttonStyle(.plain).help("開始候補　" + mic).control("input", "マイク入力、開始候補 " + mic)
+      .buttonStyle(.plain).help(detail).control("input", "マイク入力、" + detail)
       if let status = model.status {
         let counts =
           "待ち \(status.pendingChunks) 件、処理中 \(status.processingChunks) 件、失敗 \(status.failedChunks) 件"

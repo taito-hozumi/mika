@@ -16,7 +16,7 @@ def test_version(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out == "mika 0.1.0\n"
+    assert capsys.readouterr().out == "mika 0.2.0\n"
 
 
 def test_no_arguments_prints_the_same_help_as_help_flag(capsys):
@@ -91,6 +91,20 @@ def supported_platform(monkeypatch):
     monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(cli.platform, "mac_ver", lambda: ("15.1", ("", "", ""), "arm64"))
+
+
+@pytest.mark.parametrize("kind", ["private", "shared", "symlink"])
+def test_doctor_run_directory(supported_platform, capsys, tmp_path, kind):
+    run = load_config().data_dir / "run"
+    run.parent.mkdir()
+    if kind == "symlink":
+        run.symlink_to(tmp_path / "missing")
+    else:
+        run.mkdir(mode=0o700)
+        if kind == "shared":
+            run.chmod(0o750)
+    assert cli.main(["doctor"]) == (0 if kind == "private" else 1)
+    assert ("NG   Run directory" in capsys.readouterr().out) == (kind != "private")
 
 
 def test_doctor_ok(supported_platform, capsys):
@@ -674,7 +688,7 @@ def test_doctor_checks_transcription_and_recording(
     )
     assert f"OK   VAD model file present: {vad}" in output
     assert "OK   macOS 14.2 or later for recording (15.1)" in output
-    assert f"OK   Recording helper: {fake_recorder_helper} (mika-recorder 0.1.0)" in output
+    assert f"OK   Recording helper: {fake_recorder_helper} (mika-recorder 0.2.0)" in output
     assert "OK   Microphone permission: authorized" in output
     assert "OK   System audio permission: checked when recording starts" in output
 
@@ -710,7 +724,7 @@ def test_doctor_warns_about_a_helper_of_another_version(
     output = capsys.readouterr().out
     assert (
         f"WARN Recording helper {fake_recorder_helper} reports 'mika-recorder 0.0.9', but this "
-        "Mika expects 'mika-recorder 0.1.0'; rebuild it with: swift build -c release "
+        "Mika expects 'mika-recorder 0.2.0'; rebuild it with: swift build -c release "
         "--package-path recorder"
     ) in output
     assert "OK   Recording helper:" not in output

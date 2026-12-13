@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mika"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local voice memory for Apple Silicon Macs"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -84,6 +84,24 @@ include = [
     "/README.ja.md",
     "/README.md",
     "/docs/roadmap.md",
+    "/docs/assets/architecture.png",
+    "/docs/assets/architecture.svg",
+    "/docs/assets/social-preview.png",
+    "/docs/details.ja.md",
+    "/docs/details.md",
+    "/menubar/.gitignore",
+    "/menubar/Info.plist",
+    "/menubar/Package.swift",
+    "/menubar/Sources/MikaMenu/App.swift",
+    "/menubar/Sources/MikaMenu/Panel.swift",
+    "/menubar/Sources/MikaMenu/RecorderCard.swift",
+    "/menubar/Sources/MikaMenu/SettingsView.swift",
+    "/menubar/Sources/MikaMenuCore/MenuModel.swift",
+    "/menubar/Sources/MikaMenuCore/ProcessRunner.swift",
+    "/menubar/Sources/MikaMenuCore/Protocol.swift",
+    "/menubar/Tests/MikaMenuCoreTests/MenuTests.swift",
+    "/menubar/scripts/package-app.sh",
+    "/menubar/scripts/render-icon.swift",
     "/mika/__init__.py",
     "/mika/__main__.py",
     "/mika/agent_logs.py",
