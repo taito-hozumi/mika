@@ -19,7 +19,7 @@ from typing import Literal
 
 from mika.storage import mkdir_private
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 ChunkState = Literal["pending", "processing", "done", "failed"]
 FTS_CANDIDATES = 250
 QUERY_MAX_CHARS = 1000
@@ -490,6 +490,24 @@ def _migrate_v3_to_v4_data(conn: sqlite3.Connection) -> None:
         )
 
 
+_MIGRATE_V5_TO_V6 = (
+    """CREATE TABLE context_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        epoch INTEGER NOT NULL CHECK (epoch >= 0)
+    )""",
+    "INSERT INTO context_state VALUES (1, 0)",
+    """CREATE TABLE screen_context (
+        id INTEGER PRIMARY KEY,
+        session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        first_seen REAL NOT NULL,
+        last_seen REAL NOT NULL CHECK (last_seen BETWEEN first_seen AND first_seen + 300),
+        payload TEXT NOT NULL CHECK (length(CAST(payload AS BLOB)) BETWEEN 2 AND 16384),
+        UNIQUE (session_id, first_seen)
+    )""",
+    "CREATE INDEX screen_context_expiry ON screen_context(first_seen)",
+)
+
+
 def _v5_incomplete(conn: sqlite3.Connection) -> bool:
     """True for a store marked v5 by an unreleased intermediate build that lacks v5 parts.
 
@@ -768,12 +786,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
             return
         if not 0 <= version < SCHEMA_VERSION:
             _check_version(conn)
+        if version == 5 and _v5_incomplete(conn):
+            _complete_v5(conn, repair=True)
         steps = (
             (_SCHEMA_V1, None),
             (_MIGRATE_V1_TO_V2, None),
             (_MIGRATE_V2_TO_V3, None),
             (_MIGRATE_V3_TO_V4, _migrate_v3_to_v4_data),
             ((), _complete_v5),
+            (_MIGRATE_V5_TO_V6, None),
         )
         for statements, hook in steps[version:]:
             for statement in statements:

@@ -175,6 +175,18 @@ def end(
             if session is None:
                 raise ValueError(f"unknown session ID {session_id}")
             raise ValueError(f"session {session_id} already ended at a different time")
+        # Empty/interrupted sessions may have observations without any finalized audio.
+        # Keep only observations whose endpoints belong to valid recordings of this session.
+        for endpoint in ("first_seen", "last_seen"):
+            conn.execute(
+                f"""DELETE FROM screen_context WHERE session_id=? AND NOT EXISTS (
+                    SELECT 1 FROM recordings r WHERE r.session_id=screen_context.session_id
+                    AND r.duration_seconds>0
+                    AND screen_context.{endpoint} BETWEEN r.started_at
+                                                      AND r.started_at+r.duration_seconds
+                )""",
+                (session_id,),
+            )
         return session_id
 
 

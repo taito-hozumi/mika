@@ -30,7 +30,7 @@ def test_build_targets_include_every_public_module():
 
 
 def test_sdist_includes_swift_package_sources():
-    packages = ("recorder", "mic-policy", "menubar")
+    packages = ("recorder", "mic-policy", "menubar", "context")
     root = Path(__file__).resolve().parents[1]
     config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     include = set(config["tool"]["hatch"]["build"]["targets"]["sdist"]["include"])

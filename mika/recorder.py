@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeVar
 
-from mika import __version__, db, ingest
+from mika import __version__, context, db, ingest
 from mika.audio import (
     BUSY,
     OWNED,
@@ -743,7 +743,9 @@ def _data_root(config: Config) -> Path:
     return config.data_dir.resolve(strict=True)
 
 
-def _insert_session(config: Config, lock: int, started_at: float) -> tuple[int, str | None]:
+def _insert_session(
+    config: Config, lock: int, started_at: float, capture: context.Capture | None = None
+) -> tuple[int, str | None]:
     """Insert the session row, writing its marker into the locked file before the row commits.
 
     The marker (session ID, start time, store ID) is flushed to disk inside the transaction,
@@ -755,6 +757,12 @@ def _insert_session(config: Config, lock: int, started_at: float) -> tuple[int, 
         conn.execute("BEGIN IMMEDIATE")
         store = db.store_id(conn)
         session_id = db.create_session(conn, started_at)
+        if capture:
+            try:
+                capture.bind(conn, store, session_id, started_at)
+            except sqlite3.Error:
+                capture.stop()
+                _warn("screen context unavailable (session)")
         write_marker(lock, session_marker(session_id, started_at, store))
     return session_id, store
 
@@ -785,7 +793,9 @@ def _same_file(fd: int, name: str, directory: int) -> bool:
     return (info.st_dev, info.st_ino) == (opened.st_dev, opened.st_ino)
 
 
-def _create_session(config: Config) -> tuple[int, int, float, str | None]:
+def _create_session(
+    config: Config, capture: context.Capture | None = None
+) -> tuple[int, int, float, str | None]:
     """Open a session with a newly created audio/<id>/; return (id, held lock fd, start, store).
 
     The lock is taken on a temporary file in audio/ (.recording-<pid>-<random>.lock), which
@@ -810,7 +820,7 @@ def _create_session(config: Config) -> tuple[int, int, float, str | None]:
                 os.fsync(audio)
                 started_at = time.time()
                 session_id, store = _retry_db(
-                    lambda started_at=started_at: _insert_session(config, fd, started_at),
+                    lambda started_at=started_at: _insert_session(config, fd, started_at, capture),
                     time.monotonic() + DB_RETRY_SECONDS,
                 )
                 left_open = True
@@ -1297,6 +1307,7 @@ class _Control:
 
     def __init__(self) -> None:
         self.stop_requested = threading.Event()
+        self.capture: context.Capture | None = None
         self.recording_over = threading.Event()
         self.process: subprocess.Popen[str] | None = None
         self.ready = False
@@ -1386,6 +1397,8 @@ class _Control:
     def request_stop(self) -> None:
         """Stop the recording: fix the registration budget, then stop the helper."""
         self.stop_requested.set()
+        if self.capture:
+            self.capture.stop()
         if self.session is not None:
             self.session.begin_stop()
         self.stop_helper()
@@ -1510,7 +1523,11 @@ def record(
             _info("Stopped before the recording started.")
             return EXIT_OK
         try:
-            session_id, lock, started_at, store = _create_session(config)
+            if config.context.enabled and options.synthetic is None:
+                control.capture = context.Capture(config, _warn)
+                session_id, lock, started_at, store = _create_session(config, control.capture)
+            else:
+                session_id, lock, started_at, store = _create_session(config)
         except (RecorderError, OSError, sqlite3.Error) as exc:
             _warn(f"could not start a recording session: {exc}")
             return EXIT_RECORDING_PROBLEM
@@ -1643,6 +1660,15 @@ def _report_untranscribed(session: _Session) -> bool:
     return True
 
 
+def _expire_context(session: _Session) -> None:
+    try:
+        with db.open_db(session.config.db_path, create=False, busy_timeout=0.05) as conn:
+            if db.store_id(conn) == session.expect[0]:
+                context.expire_context(conn, session.config.context.retention_days)
+    except (OSError, sqlite3.Error):
+        _warn("could not expire screen context")
+
+
 def _run_helper(
     helper: Path,
     out_dir: Path,
@@ -1681,11 +1707,21 @@ def _run_helper(
         # delivered to another thread still runs its Python handler promptly.
         lines: queue.Queue[str | None] = queue.Queue()
         reader = threading.Thread(
-            target=_pump, args=(process, lines), name="mika-recorder-stdout", daemon=True
+            target=_pump,
+            args=(process, lines, control.capture),
+            name="mika-recorder-stdout",
+            daemon=True,
         )
         reader.start()
         expected = ["mic", "system"] if options.source == "both" else [options.source]
+        maintenance = 0.0
         while True:
+            if session.config.context.retention_days and time.monotonic() >= maintenance:
+                maintenance = time.monotonic() + 3600
+                try:
+                    threading.Thread(target=_expire_context, args=(session,), daemon=True).start()
+                except RuntimeError:
+                    _warn("could not start screen context maintenance")
             if control.stop_requested.is_set():
                 control.publish("stopping")
             try:
@@ -1711,6 +1747,13 @@ def _run_helper(
                         control.live = None
                 control.on_ready(transcriber)
                 if control.started and matches and not (session.stopped or session.helper_error):
+                    if (
+                        control.capture
+                        and event.get("synthetic") is False
+                        and not control.stop_requested.is_set()
+                        and process.poll() is None
+                    ):
+                        control.capture.start()
                     ready_at = time.time()
                     control.publish("recording", ready_at=ready_at)
                     control.emit(
@@ -1725,6 +1768,8 @@ def _run_helper(
                 if options.managed and options.mic_device and warning["code"] == "mic_fallback":
                     control.request_stop()
             elif kind in ("error", "stopped"):
+                if control.capture:
+                    control.capture.stop()
                 control.publish("stopping")
                 if options.managed and kind == "error":
                     control.request_stop()
@@ -1742,18 +1787,26 @@ def _run_helper(
             session.helper_error = True
             _warn("the recorder ended without reporting that it stopped")
     finally:
+        if control.capture:
+            control.capture.stop()
         control.shutdown()
         if options.managed:
             control.recording_over.set()
         control.emit("capture_ended", session_id=session.session_id)
 
 
-def _pump(process: subprocess.Popen[str], lines: "queue.Queue[str | None]") -> None:
+def _pump(
+    process: subprocess.Popen[str],
+    lines: "queue.Queue[str | None]",
+    capture: context.Capture | None,
+) -> None:
     assert process.stdout is not None
     try:
         for line in process.stdout:
             lines.put(line)
     finally:
+        if capture:
+            capture.stop()
         lines.put(None)
 
 

@@ -13,7 +13,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from mika import __version__, db, vector_snapshot
+from mika import __version__, context, db, vector_snapshot
 from mika.audio import open_recording, recording_path
 from mika.config import Config, ConfigError, Search, create_default_config, load_config
 from mika.embeddings import (
@@ -213,8 +213,8 @@ def record(args: argparse.Namespace) -> int:
 
 def initialize_storage(config: Config) -> None:
     mkdir_private(config.audio_dir)
-    with db.open_db(config.db_path):
-        pass
+    with db.open_db(config.db_path) as conn:
+        context.expire_context(conn, config.context.retention_days)
     _recover_interrupted_sessions(config)
 
 
@@ -434,11 +434,65 @@ def _status_json(args: argparse.Namespace) -> int:
     return 0
 
 
+def _context_status(config: Config) -> str:
+    helper = "available" if context.find_helper(config) else "missing"
+    count = 0
+    if config.db_path.exists():
+        with db.open_db(config.db_path, read_only=True) as conn:
+            count = conn.execute("SELECT count(*) FROM screen_context").fetchone()[0]
+    return f"Screen context: enabled, helper {helper}, {count} saved intervals"
+
+
+def _context_command(args) -> int:
+    config = load_config()
+    try:
+        if args.action == "clear":
+            print(
+                "Clearing stops screen context for all current recordings until restart.",
+                file=sys.stderr,
+            )
+            with db.open_db(config.db_path, create=False) as conn:
+                count = context.clear_context(conn, all=args.all, session_id=args.session)
+            print(f"Cleared {count} screen context intervals.")
+            return 0
+        with db.open_db(config.db_path, read_only=True) as conn:
+            items = context.read_context(
+                conn,
+                session_id=args.session,
+                recording_id=args.recording,
+                seconds=args.seconds,
+                radius=args.radius,
+                retention_days=config.context.retention_days,
+            )
+    except (ValueError, OverflowError) as exc:
+        print(f"mika context: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(items, ensure_ascii=False))
+    else:
+        for item in items:
+            screens = [
+                f"#{screen['d']} " + ", ".join(app["name"] for app in screen["apps"])
+                for screen in item["screens"]
+            ]
+            if item["truncated"]:
+                screens.append("…")
+            print(
+                f"{item['first_seen']:.3f}–{item['last_seen']:.3f} "
+                f"layout {item['layout']} front {item['front']['name']} | " + " | ".join(screens)
+            )
+        if not items:
+            print("No screen context in range.")
+    return 0
+
+
 def status() -> int:
     config = load_config()
     print(f"Config: {config.config_path}")
     print(f"Data:   {config.data_dir}")
     print(f"DB:     {config.db_path}")
+    if config.context.enabled:
+        print(_context_status(config))
     if not config.db_path.exists():
         print(_NOT_SET_UP)
         return 0
@@ -505,6 +559,11 @@ def doctor(*, probe_helper: bool = True) -> int:
             report("OK", f"{label} files present: {path} ({note}).")
     if (search.embedding_model_path or search.reranker_model_path) and missing:
         report("NG", f"search extra missing ({', '.join(missing)})")
+    if config.context.enabled:
+        try:
+            report("OK" if context.find_helper(config) else "WARN", _context_status(config))
+        except (OSError, sqlite3.Error):
+            report("WARN", "Screen context: enabled, storage unavailable")
     _doctor_transcription(config, report)
     if system == "Darwin" and probe_helper:
         _doctor_recording(config, report)
@@ -706,6 +765,7 @@ def main(argv: list[str] | None = None) -> int:
         "tail": "show recent transcript segments",
         "list": "list recordings",
         "show": "show a recording and its transcript",
+        "context": "show or clear local screen context",
         "status": "show storage paths and recording status",
         "doctor": "check the local environment",
         "import-agent-logs": "import configured local AI conversation logs",
@@ -719,6 +779,20 @@ def main(argv: list[str] | None = None) -> int:
         for name, description in help_text.items()
     }
     onboarding.arguments(subparsers["init"])
+    actions = subparsers["context"].add_subparsers(dest="action", required=True)
+    view = actions.add_parser("show", help="show local app observations")
+    scope = view.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--session", type=int)
+    scope.add_argument("--recording", type=int)
+    view.add_argument("--seconds", type=float, help="offset from recording start")
+    view.add_argument("--radius", type=float, help="seconds each side (0–60, default 30)")
+    view.add_argument("--json", action="store_true")
+    clear = actions.add_parser(
+        "clear", help="delete history and stop collection until next recording"
+    )
+    target = clear.add_mutually_exclusive_group(required=True)
+    target.add_argument("--session", type=int)
+    target.add_argument("--all", action="store_true")
     subparsers["show"].add_argument("recording_id", type=int, help="recording ID from 'mika list'")
     subparsers["mcp"].add_argument(
         "--db", type=Path, help="transcript database (defaults to the configured database)"
@@ -808,6 +882,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "status" and args.json:
             return _status_json(args)
+        if args.command == "context":
+            return _context_command(args)
         if args.command == "show":
             return show(args.recording_id)
         if args.command == "worker":

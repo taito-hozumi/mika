@@ -1,0 +1,455 @@
+import io
+import json
+import os
+import sqlite3
+import sys
+import threading
+import time
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from legacy_db import create_v4_database
+
+from mika import cli, context, db, ingest, init_config, recorder, retention
+from mika.config import ConfigError, Context, default_toml, load_config, parse_config
+
+
+def test_config_and_init(monkeypatch):
+    monkeypatch.setenv("MIKA_CONTEXT_ENABLED", "true")
+    config = load_config()
+    assert not config.context.enabled
+    assert tomllib.loads(default_toml(config))["context"] == dict(
+        enabled=False, retention_days=0, exclude_bundle_ids=[], helper_path=""
+    )
+    path = config.config_path
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '[context]\nenabled=true\nhelper_path="bin/test"\nexclude_bundle_ids=["Org.Example"]\n'
+    )
+    assert load_config().context == Context(
+        True, ("org.example",), 0, str(path.parent / "bin/test")
+    )
+    source = init_config.Snapshot.read(path)
+    assert init_config.candidate(source, {}) == source.content
+    pytest.importorskip("tomlkit")
+    updated = init_config.candidate(source, {"record.transcribe": False})
+    assert tomllib.loads(updated.decode())["context"] == source.raw()["context"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        dict(enabled=1),
+        dict(retention_days=True),
+        dict(retention_days=-1),
+        dict(retention_days=3651),
+        dict(exclude_bundle_ids=["x"] * 33),
+        dict(exclude_bundle_ids=[" bad"]),
+        dict(exclude_bundle_ids=[1]),
+        dict(helper_path=" "),
+        dict(titles_enabled=True),
+        dict(mcp_enabled=True),
+    ],
+)
+def test_invalid_config(bad):
+    with pytest.raises(ConfigError):
+        parse_config({"context": bad}, {})
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_v5_atomic_upgrade(tmp_path, monkeypatch, partial):
+    path, _, _ = create_v4_database(tmp_path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        db._complete_v5(conn)
+        if partial:
+            conn.execute("DROP INDEX segment_embeddings_model_idx")
+        state = db.read_index_state(conn)
+        conn.execute("PRAGMA user_version=5")
+    with pytest.raises(sqlite3.OperationalError, match="migrate"), db.open_db(path, read_only=True):
+        pass
+    with monkeypatch.context() as m:
+        m.setattr(db, "_MIGRATE_V5_TO_V6", (*db._MIGRATE_V5_TO_V6, "BAD SQL"))
+        with pytest.raises(sqlite3.OperationalError), db.open_db(path):
+            pass
+    with closing(sqlite3.connect(path)) as conn:
+        conn.row_factory = sqlite3.Row
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.read_index_state(conn) == state
+        assert db._v5_incomplete(conn) == partial
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='context_state'").fetchone()
+
+    def upgrade(_):
+        with db.open_db(path) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+            assert conn.execute("SELECT epoch FROM context_state").fetchone()[0] == 0
+            return db.read_index_state(conn)
+
+    with ThreadPoolExecutor(2) as pool:
+        left, right = pool.map(upgrade, range(2))
+    assert left == right
+    if partial:
+        assert left[0] == state[0] and left[1] == state[1] + 1 and left[2] != state[2]
+    else:
+        assert left[:3] == state[:3]  # DDL advances SQLite schema_version.
+        assert left[3] > state[3]
+
+
+APP = {"id": "org.Editor", "name": "エディタ"}
+
+
+def event(**changes):
+    obj = dict(v=1, run="test", seq=1, at=100, layout=1, front=APP, screens=[dict(d=1, apps=[APP])])
+    obj.update(changes)
+    return json.dumps(obj).encode() + b"\n"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"\xff\n",
+        b"{}" * 9000 + b"\n",
+        event()[:-1],
+        event() + event(),
+        event().replace(b'"v": 1', b'"v": 0, "v": 1'),
+        event(v=True),
+        event(v=2),
+        event(run="unknown"),
+        event(seq=-1),
+        event(seq=1.0),
+        event(layout=False),
+        event(at=float("nan")),
+        event(at=103),
+        event(at=99),
+        event(at=True),
+        event(session_id=1),
+        event(front=dict(APP, title="hidden")),
+        event(front=dict(APP, name="a\nb")),
+        event(front=dict(APP, name="あ" * 43)),
+        event(front=dict(APP, id="com.1Password.1Password.agent")),
+        event(front=dict(APP, id="org.Secret")),
+        event(screens=[]),
+        event(screens=[{}] * 5),
+        event(screens=[dict(d=True, apps=[])]),
+        event(screens=[dict(d=1, apps=[APP, APP])]),
+        event(screens=[dict(d=1, apps=[dict(APP, title="hidden")])]),
+        event(truncated=1),
+    ],
+)
+def test_invalid_wire(line):
+    with pytest.raises(ValueError):
+        context.decode_line(line, "test", 100, 100, ("org.secret",))
+
+
+def sample(seq=1, at=100, **kw):
+    return context.decode_line(event(seq=seq, at=at, **kw), "test", 100, at)
+
+
+def new_session(conn):
+    with conn:
+        sid = db.create_session(conn, 100)
+    return context.Session(db.store_id(conn), sid, 100, 0)
+
+
+def ranges(conn):
+    return [
+        tuple(row)
+        for row in conn.execute("SELECT first_seen,last_seen FROM screen_context ORDER BY id")
+    ]
+
+
+def test_merge_and_gaps(tmp_path):
+    with db.open_db(tmp_path / "test.db") as conn:
+        session = new_session(conn)
+        original = db.read_index_state(conn)
+        writer = context.Intervals(session)
+        for i in range(12):
+            assert writer.add(conn, sample(i + 1, 100 + i * 30), i * 30)
+        assert ranges(conn) == [(100, 400), (430, 430)]
+        assert writer.add(conn, sample(13, 465), 365)
+        assert writer.add(conn, sample(14, 501), 401)
+        assert writer.add(conn, sample(16, 502), 402)
+        assert writer.add(conn, sample(17, 503), 409)
+        assert writer.add(conn, sample(18, 499), 410)
+        assert writer.add(conn, sample(19, 500, layout=2), 411)
+        assert not writer.add(conn, sample(19, 501), 412)
+        assert writer.add(conn, sample(20, 504, layout=2), 415)
+        assert not writer.add(conn, sample(21, 504, layout=2), 416)
+        assert ranges(conn) == [
+            (100, 400),
+            (430, 465),
+            (501, 501),
+            (502, 502),
+            (503, 503),
+            (499, 499),
+            (500, 500),
+            (504, 504),
+        ]
+        assert db.read_index_state(conn) == original
+        assert json.loads(sample().payload).keys() == {
+            "v",
+            "front",
+            "screens",
+            "layout",
+            "truncated",
+        }
+
+
+def test_clear_race_and_cascade(tmp_path):
+    path = tmp_path / "store"
+    with db.open_db(path) as conn, db.open_db(path) as other:
+        session, second = new_session(conn), new_session(conn)
+        writer = context.Intervals(session)
+        assert writer.add(conn, sample(), 0)
+        assert context.Intervals(second).add(conn, sample(), 0)
+        for bad in [
+            replace(session, store_id="other"),
+            replace(session, started_at=99),
+            replace(session, session_id=777),
+        ]:
+            with pytest.raises(context.StaleSession):
+                context.Intervals(bad).add(conn, sample(2, 101), 1)
+        with other:
+            other.execute("""CREATE TRIGGER fail BEFORE DELETE ON screen_context
+                              BEGIN SELECT RAISE(ABORT, 'failed'); END""")
+        with pytest.raises(sqlite3.IntegrityError):
+            context.clear_context(other, all=True)
+        assert writer.add(conn, sample(2, 101), 1)
+        other.execute("DROP TRIGGER fail")
+        assert context.clear_context(other, session_id=session.session_id) == 1
+        with pytest.raises(context.StaleSession):
+            writer.add(conn, sample(3, 102), 2)
+        assert ranges(conn) == [(100, 100)]
+        with conn:
+            conn.execute("DELETE FROM sessions WHERE id=?", (second.session_id,))
+        assert not ranges(conn)
+
+
+def test_retention_and_cli(capsys, write_wav):
+    config = load_config()
+    sid = ingest.start(config, 100)
+    wav = write_wav(config.audio_dir / f"{sid}/test.wav", 16000 * 10)
+    rid = ingest.add(config, sid, "mic", 100, f"{sid}/test.wav")
+    with db.open_db(config.db_path) as conn:
+        writer = context.Intervals(context.Session(db.store_id(conn), sid, 100, 0))
+        for i, at in enumerate([100, 101, 109, 112], 1):
+            writer.add(conn, sample(i, at, layout=1 if i < 3 else i), at)
+        with conn:
+            chunk = conn.execute("SELECT id FROM chunks").fetchone()[0]
+            db.add_segment(conn, chunk, 0, 1, "speech")
+            conn.execute("UPDATE chunks SET state='done'")
+    ingest.end(config, sid, 120)
+    with db.open_db(config.db_path) as conn:
+        assert ranges(conn) == [(100, 101), (109, 109)]
+        with pytest.raises(context.StaleSession):
+            writer.add(conn, sample(5, 113), 113)
+        assert retention.expire_audio(conn, config.audio_dir, 7, 700000) == 1
+        assert not wav.exists()
+        assert context.expire_context(conn, 0, now=700000) == 0
+        assert ranges(conn) == [(100, 101), (109, 109)]
+    args = ["context", "show", "--recording", str(rid), "--seconds"]
+    assert cli.main([*args, "0.5", "--radius", "0", "--json"]) == 0
+    assert [item["first_seen"] for item in json.loads(capsys.readouterr().out)] == [100]
+    assert cli.main([*args, "nan"]) == 1
+    assert cli.main([*args, "11"]) == 1
+    assert cli.main([*args, "1", "--radius", "61"]) == 1
+    assert cli.main(["context", "show", "--session", str(sid)]) == 0
+    assert "エディタ" in capsys.readouterr().out
+    with db.open_db(config.db_path) as conn:
+        assert context.expire_context(conn, 1, now=86499) == 0
+        assert context.expire_context(conn, 1, now=86500) == 1
+        assert ranges(conn) == [(109, 109)]
+    assert cli.main(["context", "clear", "--session", str(sid)]) == 0
+    assert cli.main(["context", "clear", "--all"]) == 0
+    with db.open_db(config.db_path) as conn:
+        assert not ranges(conn)
+        assert conn.execute("SELECT count(*) FROM recordings").fetchone()[0] == 1
+        assert conn.execute("SELECT text FROM segments").fetchone()[0] == "speech"
+
+
+def test_empty_recovery():
+    config = load_config()
+    config.audio_dir.mkdir(parents=True)
+    sid, fd, start, store = recorder._create_session(config)
+    with db.open_db(config.db_path) as conn:
+        context.Intervals(context.Session(store, sid, start, 0)).add(
+            conn, context.Sample(1, start, sample().payload), 0
+        )
+    os.close(fd)
+    assert recorder.recover_sessions(config) == 1
+    with db.open_db(config.db_path) as conn:
+        assert ranges(conn) == []
+
+
+def test_bounded_reader_and_busy_db(tmp_path):
+    capture = context.Capture(load_config(), lambda _: None)
+    capture._read(io.BytesIO(b"x" * 20000 + b"\n" + event() * 10))
+    assert capture.pending.qsize() == 8
+    assert capture.pending.get()[2]
+    path = tmp_path / "db"
+    with db.open_db(path, busy_timeout=0.05) as conn, db.open_db(path) as other:
+        writer = context.Intervals(new_session(conn))
+        writer.add(conn, sample(), 0)
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError):
+            writer.add(conn, sample(2, 101), 1)
+        other.rollback()
+        writer.add(conn, sample(3, 102), 2)
+        assert ranges(conn) == [(100, 100), (102, 102)]
+
+
+@pytest.mark.parametrize(
+    "mode", ["off", "synthetic", "reported_synthetic", "missing", "broken", "crash", "hang", "ok"]
+)
+def test_independent_helper(tmp_path, monkeypatch, capsys, mode):
+    config = load_config()
+    audio = tmp_path / "fake-audio"
+    audio.write_text(
+        f"#!{sys.executable}\n" + Path(__file__).with_name("fake_recorder.py").read_text()
+    )
+    if mode == "reported_synthetic":
+        audio.write_text(audio.read_text().replace('"synthetic": False', '"synthetic": True'))
+    audio.chmod(0o700)
+    helper = tmp_path / "fake-context"
+    marker = tmp_path / "started"
+    if mode != "missing":
+        helper.write_text(
+            f"""#!{sys.executable}
+import json, os, sys, time
+from pathlib import Path
+settings=json.loads(sys.stdin.readline())
+Path({str(marker)!r}).write_text(str(os.getpid()))
+if {mode!r}=="crash":
+    print("untrusted stderr",file=sys.stderr)
+    raise SystemExit(4)
+if {mode!r}=="hang":
+    time.sleep(20)
+print("untrusted stdout",flush=True)
+obj=json.loads({event()!r})
+obj.update(run=settings['run'],at=time.time())
+print(json.dumps(obj),flush=True)
+for line in sys.stdin:
+    if line.strip()=="stop": break
+"""
+            if mode != "broken"
+            else "invalid executable"
+        )
+        helper.chmod(0o700)
+    config = replace(config, context=Context(enabled=mode != "off", helper_path=str(helper)))
+    options = recorder.RecordOptions(
+        duration=0.4,
+        rotate_seconds=1,
+        transcribe=False,
+        synthetic="sine" if mode == "synthetic" else None,
+    )
+    calls = []
+    original = context.subprocess.Popen
+
+    def launch(args, *pos, **kwargs):
+        if str(args[0]) == str(helper):
+            calls.append(args)
+        return original(args, *pos, **kwargs)
+
+    monkeypatch.setattr(context.subprocess, "Popen", launch)
+    started = time.monotonic()
+    assert recorder.record(config, audio, options, build_worker=None) == 0
+    elapsed = time.monotonic() - started
+    assert len(calls) == int(mode not in ("off", "synthetic", "reported_synthetic", "missing"))
+    assert marker.exists() == (mode in ("ok", "hang", "crash"))
+    if mode == "hang":
+        pid = int(marker.read_text())
+        assert elapsed < 1.3
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail("context process survived shutdown")
+    with db.open_db(config.db_path, read_only=True) as conn:
+        assert conn.execute("SELECT count(*) FROM recordings").fetchone()[0] == 2
+        assert conn.execute("SELECT ended_at FROM sessions").fetchone()[0] is not None
+        assert len(ranges(conn)) == int(mode == "ok")
+    output = capsys.readouterr()
+    assert "untrusted" not in output.out + output.err
+    if mode in ("crash", "missing", "broken"):
+        assert "screen context" in output.err
+
+
+def test_helper_not_from_path_or_probed(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "mika-context"
+    path.write_text("#!/bin/sh\nexit 1")
+    path.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(context, "__file__", str(tmp_path / "mika/context.py"))
+    config = load_config()
+    assert context.find_helper(config) is None
+    config.config_path.parent.mkdir(parents=True)
+    config.config_path.write_text('[context]\nenabled=true\nhelper_path="../mika-context"\n')
+    assert cli.main(["setup"]) == 0
+    assert cli.main(["status"]) == 0
+    cli.doctor(probe_helper=False)
+    assert capsys.readouterr().out.count("Screen context: enabled, helper available, 0") == 2
+
+
+def test_stopped_while_waiting_for_db(tmp_path):
+    with db.open_db(tmp_path / "store") as conn:
+        writer = context.Intervals(new_session(conn))
+        stop = threading.Event()
+
+        def observe(statement):
+            if "INSERT INTO screen_context" in statement:
+                stop.set()
+
+        conn.set_trace_callback(observe)
+        with pytest.raises(context.StaleSession):
+            writer.add(conn, sample(), 0, stop)
+        assert not ranges(conn)
+
+
+def test_recording_offsets_span_adjacent_audio_but_never_another_session(tmp_path):
+    with db.open_db(tmp_path / "store") as conn:
+        a, b = new_session(conn), new_session(conn)
+        with conn:
+            rid = db.add_recording(conn, a.session_id, "first.wav", 100, 10, "mic")
+            db.add_recording(conn, a.session_id, "second.wav", 110, 10, "mic")
+        for session in (a, b):
+            context.Intervals(session).add(conn, sample(at=111), 0)
+        assert context.read_context(conn, recording_id=rid) == []
+        items = context.read_context(conn, recording_id=rid, seconds=9, radius=2)
+        assert [item["session_id"] for item in items] == [a.session_id]
+
+
+def test_explicit_retention_applies_even_when_collection_is_off():
+    config = load_config()
+    with db.open_db(config.db_path) as conn:
+        session = new_session(conn)
+        context.Intervals(session).add(conn, sample(), 0)
+    cli.initialize_storage(config)
+    with db.open_db(config.db_path) as conn:
+        assert ranges(conn) == [(100, 100)]
+    cli.initialize_storage(replace(config, context=Context(retention_days=1)))
+    with db.open_db(config.db_path) as conn:
+        assert not ranges(conn)
+
+
+def test_clear_before_ready_does_not_rebind_to_new_epoch(monkeypatch):
+    config = load_config()
+    config.audio_dir.mkdir(parents=True)
+    capture = context.Capture(config, lambda _: None)
+    sid, fd, _, _ = recorder._create_session(config, capture)
+    try:
+        with db.open_db(config.db_path) as conn:
+            context.clear_context(conn, session_id=sid)
+        monkeypatch.setattr(context, "find_helper", lambda _: Path("/unused"))
+        monkeypatch.setattr(context.subprocess, "Popen", lambda *a, **kw: pytest.fail("started"))
+        capture._run()
+        assert capture.closed.is_set()
+    finally:
+        os.close(fd)

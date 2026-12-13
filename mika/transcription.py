@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, TypeVar
 
-from mika import db, vector_snapshot
+from mika import context, db, vector_snapshot
 from mika.audio import SAMPLE_RATE, inspect_wave, open_recording, recording_path
 from mika.config import Config
 from mika.embeddings import (
@@ -299,6 +299,7 @@ class TranscriptionWorker:
         ):
             return
         self._swept_at = clock
+        context.expire_context(conn, self.config.context.retention_days, now)
         sweep_session_dirs(conn, self.config.audio_dir, self.config.audio_retention_days, now)
 
     def _sync_bm25_if_needed(self, conn: sqlite3.Connection) -> None:

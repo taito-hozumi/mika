@@ -272,7 +272,7 @@ def test_v4_migration_adds_index_state_and_keeps_rows_fts_deleted_at_and_embeddi
     ):
         pass
     with db.open_db(path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 6
         (hit,) = db.search_segments(conn, "青いノート")
         assert (hit["id"], hit["recording_id"], hit["text"]) == (
             segment_id,
@@ -298,12 +298,12 @@ def test_v4_migration_adds_index_state_and_keeps_rows_fts_deleted_at_and_embeddi
         assert db.read_index_state(conn) == state
 
 
-def test_v1_legacy_migration_reaches_v5_with_index_state(tmp_path):
+def test_v1_legacy_migration_reaches_v6_with_index_state(tmp_path):
     from legacy_db import create_v1_database
 
     path, recording_id, segment_id = create_v1_database(tmp_path)
     with db.open_db(path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
         assert db.read_index_state(conn) is not None
         assert [row[0] for row in db.ranked_segment_matches(conn, "青いノート")] == [segment_id]
         assert db.get_recording(conn, recording_id)["deleted_at"] == 200
@@ -440,6 +440,8 @@ def test_migration_retries_transient_busy_and_reraises_other_errors(tmp_path, mo
         assert calls == [code, code]
         with closing(sqlite3.connect(path)) as raw, raw:
             raw.execute("PRAGMA user_version = 4")
+            raw.execute("DROP TABLE screen_context")
+            raw.execute("DROP TABLE context_state")
             raw.execute("DROP TABLE index_state")
             for name, _ in db.GENERATION_TRIGGERS:
                 raw.execute(f"DROP TRIGGER {name}")
@@ -712,7 +714,7 @@ def test_early_v4_store_gets_current_bm25_tokens_and_triggers(tmp_path):
         )
         raw.execute("PRAGMA user_version = 4")
     with db.open_db(path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
         assert conn.execute("SELECT tokens FROM segment_bm25 WHERE segment_id = 1").fetchone()[
             0
         ] == db.tokenize_bm25("佐々木さんの議事録")
@@ -905,11 +907,13 @@ def test_intermediate_v5_store_is_completed_on_writer_open(tmp_path):
         raw.execute("UPDATE chunks SET recording_id = 1 WHERE id = 2")
         raw.execute("UPDATE recordings SET started_at = 150 WHERE id = 1")
         raw.execute("PRAGMA user_version = 5")
-    with db.open_db(path, read_only=True) as conn:
-        # Readers accept the version but never trust snapshots of the partial store.
-        assert db.read_index_state(conn) is None
+    with pytest.raises(sqlite3.OperationalError, match="schema version 5.*migrate"):
+        with db.open_db(path, read_only=True):
+            pass
+    with closing(sqlite3.connect(path)) as raw:
+        assert db.read_index_state(raw) is None
     with db.open_db(path, create=False) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
         state = db.read_index_state(conn)
         assert state is not None and len(state[2]) == 16
         names = {

@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
@@ -79,6 +80,14 @@ class AgentLogs:
 
 
 @dataclass(frozen=True)
+class Context:
+    enabled: bool = False
+    exclude_bundle_ids: tuple[str, ...] = ()
+    retention_days: int = 0
+    helper_path: str = ""
+
+
+@dataclass(frozen=True)
 class DualMac:
     enabled: bool = False
     peer_name: str = ""
@@ -94,6 +103,7 @@ class Config:
     record: Record = field(default_factory=Record)
     search: Search = field(default_factory=Search)
     agent_logs: AgentLogs = field(default_factory=AgentLogs)
+    context: Context = field(default_factory=Context)
     dual_mac: DualMac = field(default_factory=DualMac)
 
     @property
@@ -111,6 +121,7 @@ _SECTIONS = {
     "record": Record,
     "search": Search,
     "agent_logs": AgentLogs,
+    "context": Context,
     "dual_mac": DualMac,
 }
 _ENV_FIELDS = {
@@ -132,6 +143,17 @@ _ENV_FIELDS = {
 
 def _value(name, value, default):
     expected = type(default)
+    if name == "context.exclude_bundle_ids":
+        if (
+            not isinstance(value, list)
+            or len(value) > 32
+            or not all(
+                isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,255}", item)
+                for item in value
+            )
+        ):
+            raise ConfigError(f"{name}: expected up to 32 bundle identifiers")
+        return tuple(item.lower() for item in value)
     if expected is tuple:
         if not isinstance(value, list) or not all(
             isinstance(item, str) and item.strip() and "\x00" not in item for item in value
@@ -148,7 +170,11 @@ def _value(name, value, default):
     ):
         raise ConfigError(f"{name}: expected a non-empty model name")
     if name in _PATH_SETTINGS and ("\x00" in value or (value and not value.strip())):
-        kind = "file" if name in ("vad.model_path", "record.helper_path") else "directory"
+        kind = (
+            "file"
+            if name in ("vad.model_path", "record.helper_path", "context.helper_path")
+            else "directory"
+        )
         raise ConfigError(f"{name}: expected a local {kind} path or an empty string")
     if name == "asr.language" and ("\x00" in value or value != value.strip()):
         raise ConfigError(f"{name}: expected a language name such as Japanese, or empty for auto")
@@ -158,6 +184,8 @@ def _value(name, value, default):
         raise ConfigError(f"{name}: expected an integer from 1 to 86400")
     if name == "search.rerank_candidates" and not 1 <= value <= 200:
         raise ConfigError(f"{name}: expected an integer from 1 to 200")
+    if name == "context.retention_days" and not 0 <= value <= 3650:
+        raise ConfigError(f"{name}: expected an integer from 0 to 3650")
     if expected is int and value < 0:
         raise ConfigError(f"{name}: expected a non-negative integer")
     if expected is float:
@@ -173,6 +201,7 @@ _PATH_SETTINGS = {
     "asr.model_path": "MIKA_ASR_MODEL_PATH",
     "vad.model_path": "MIKA_VAD_MODEL_PATH",
     "record.helper_path": "MIKA_RECORDER",
+    "context.helper_path": None,
     "search.embedding_model_path": "MIKA_EMBEDDING_MODEL_PATH",
     "search.reranker_model_path": "MIKA_RERANKER_MODEL_PATH",
 }
@@ -310,6 +339,9 @@ def parse_config(raw: dict, env: Mapping[str, str]) -> Config:
 
 
 _DEFAULT_COMMENTS = {
+    "context.enabled": "During recording, save front and visible app names and IDs locally.",
+    "context.retention_days": "0 keeps history indefinitely. Delete with mika context clear.",
+    "context.helper_path": "Empty uses checkout: swift build -c release --package-path context.",
     "asr.model": "A label shown by 'mika doctor'. It does not choose the model; model_path does.",
     "asr.model_path": "A local Qwen3-ASR MLX directory. Empty leaves transcription off.",
     "vad.model_path": "A local Silero VAD ONNX file, required while VAD is enabled.",
