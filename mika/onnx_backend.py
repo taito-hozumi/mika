@@ -18,7 +18,8 @@ ONNX_BATCH_SIZE = 4
 
 # uv sync removes the extras it is not given, so the command lists every extra Mika uses.
 SEARCH_INSTALL_HINT = (
-    "install the search extra (for example: uv sync --locked --extra mcp --extra search; "
+    "install the search extra (for example: "
+    "uv sync --locked --extra setup --extra mcp --extra search; "
     "add --extra asr if you also transcribe locally)"
 )
 _INPUT_NAMES = {"input_ids", "attention_mask", "token_type_ids"}

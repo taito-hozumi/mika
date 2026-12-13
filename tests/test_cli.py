@@ -360,7 +360,9 @@ def test_doctor_reports_files_without_loading_the_model(
 def test_search_loaders_require_the_search_extra(monkeypatch, tmp_path):
     monkeypatch.setenv("MIKA_EMBEDDING_MODEL_PATH", str(_model_dir(tmp_path / "ruri")))
     monkeypatch.setattr(cli, "_missing_search_modules", lambda: ["onnxruntime"])
-    with pytest.raises(ConfigError, match="uv sync --locked --extra mcp --extra search"):
+    with pytest.raises(
+        ConfigError, match="uv sync --locked --extra setup --extra mcp --extra search"
+    ):
         cli._embedding_loader(load_config().search)
 
 
@@ -708,7 +710,8 @@ def test_doctor_reports_transcription_and_recording_problems(
     assert cli.main(["doctor"]) == 1
     output = capsys.readouterr().out
     assert (
-        "NG   asr extra missing (mlx_qwen3_asr); uv sync --locked --extra mcp --extra asr" in output
+        "NG   asr extra missing (mlx_qwen3_asr); "
+        "uv sync --locked --extra setup --extra mcp --extra asr" in output
     )
     assert "NG   macOS 14.2 or later for recording (14.1)" in output
     assert "NG   Microphone permission: denied" in output

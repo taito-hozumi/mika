@@ -250,3 +250,18 @@ def test_retry_and_redirect_limits(mock, capsys):
     apply(capsys, "vad", code=1)
     assert len(urls) == 8
     assert not load_config().config_path.exists()
+
+
+def test_retry_discards_partial_write(mock, monkeypatch, tmp_path):
+    attempts = iter([b"long partial data", GOOD])
+
+    def stream(asset, f):
+        data = next(attempts)
+        f.write(data)
+        if data != GOOD:
+            raise HTTPError("https://example.invalid", 503, "wait", {}, None)
+
+    monkeypatch.setattr(model_fetch, "_stream", stream)
+    path = tmp_path / "file"
+    model_fetch._download(CATALOG["vad"].files[0], path)
+    assert path.read_bytes() == GOOD

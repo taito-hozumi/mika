@@ -18,6 +18,7 @@ from mika import asr_backend, integrations, model_fetch, recorder
 from mika.config import (
     _ENV_FIELDS,
     Config,
+    _looks_like_path,
     config_paths,
     load_config,
     parse_config,
@@ -82,7 +83,11 @@ def _prompt(args, config, fetch, local):
     if args.profile not in PROFILES:
         raise UsageError("Unknown profile")
     if args.profile != "storage" and not (args.helper or args.build_recorder):
-        helper = recorder.find_helper(config)
+        try:
+            helper = recorder.find_helper(config)
+        except recorder.RecorderError as exc:
+            print(exc, file=sys.stderr)
+            helper = None
         if helper and not config.record.helper_path and helper != recorder._checkout_helper():
             if _yes(f"Save the helper found on PATH for Mika.app? {helper.absolute()}"):
                 args.helper = str(helper.absolute())
@@ -93,6 +98,10 @@ def _prompt(args, config, fetch, local):
                 args.build_recorder = str(RECORDER)
             else:
                 args.helper = _ask("Installed helper absolute path (empty to skip):") or None
+    if args.profile == "speech" and not config.record.transcribe:
+        args.replace = [key for key in args.replace if key != "record.transcribe"]
+        if _yes("Enable transcription (record.transcribe) for speech?"):
+            args.replace.append("record.transcribe")
     for name, model in CATALOG.items():
         if name in fetch or name in local or value(config, model.key):
             continue
@@ -281,7 +290,9 @@ def _plan(args, source, config, fetch, local, result):
     for key in changes:
         section, field = key.split(".")
         old = raw.get(section, {}).get(field, "")
-        if old != "" or (key == "asr.model_path" and config.asr.model_path):
+        if old != "" or (
+            key == "asr.model_path" and _looks_like_path(raw.get("asr", {}).get("model", ""))
+        ):
             replaced.append(key)
     result["replace_required"] = replaced
     result["previous"] = {key: value(config, key) for key in changes}
@@ -313,8 +324,9 @@ def _check_accepts(args, result):
 def _authorize(args, source, result, downloads, interactive):
     if args.config_sha256 is not None and args.config_sha256 != source.digest:
         raise UsageError("Stale --config-sha256. Re-run --plan")
-    if set(args.replace) != set(result["replace_required"]) or (
-        args.replace and not args.config_sha256
+    if not interactive and (
+        set(args.replace) != set(result["replace_required"])
+        or (args.replace and not args.config_sha256)
     ):
         raise UsageError(
             "Existing values require exact --replace keys and --config-sha256 from --plan"
@@ -322,6 +334,8 @@ def _authorize(args, source, result, downloads, interactive):
     accepted = _check_accepts(args, result)
     if not interactive and not args.apply:
         raise UsageError("Use --apply to perform changes or --plan to inspect")
+    if interactive and result["blockers"]:
+        raise ValueError("Resolve prerequisites before applying")
     for model in downloads:
         if model.consent not in accepted:
             if not interactive or not _yes(
@@ -372,7 +386,10 @@ def _summary(result):
             lines.append("Environment overrides: " + ", ".join(result["overrides"]))
         for key, new in result.get("changes", {}).items():
             lines.append(f"{key}: {result['previous'][key]!r} → {new!r}")
-        lines.extend(f"Requires --replace {key}" for key in result.get("replace_required", []))
+        lines.extend(
+            f"Overwrite: {key} (non-interactive: --replace {key})"
+            for key in result.get("replace_required", [])
+        )
         lines.extend(f"Blocked: {msg}" for msg in result.get("blockers", []))
     if result.get("cli_json"):
         lines.append(f"Mika.app suggestion: {result['cli_json']}")
@@ -396,7 +413,11 @@ def _run(args, result):
     from mika import cli
 
     if args.print_mcp:
-        if any(v for k, v in vars(args).items() if k not in ("command", "print_mcp", "json")):
+        if any(
+            v not in (False, None, [])
+            for k, v in vars(args).items()
+            if k not in ("command", "print_mcp", "json")
+        ):
             raise UsageError("--print-mcp is a standalone operation")
         print(integrations.WARNING, file=sys.stderr)
         return integrations.mcp(load_config(), args.print_mcp)

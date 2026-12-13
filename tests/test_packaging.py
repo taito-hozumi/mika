@@ -29,23 +29,39 @@ def test_build_targets_include_every_public_module():
     assert modules <= set(targets["sdist"]["include"])
 
 
-def test_sdist_includes_the_recorder_sources():
+def test_sdist_includes_swift_package_sources():
+    packages = ("recorder", "mic-policy", "menubar")
     root = Path(__file__).resolve().parents[1]
     config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     include = set(config["tool"]["hatch"]["build"]["targets"]["sdist"]["include"])
     if (root / ".git").exists():
         tracked = subprocess.check_output(
-            ["git", "ls-files", "-z", "--", "recorder"], cwd=root, text=True
+            [
+                "git",
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                *packages,
+            ],
+            cwd=root,
+            text=True,
         )
         paths = [Path(path) for path in tracked.split("\0") if path]
     else:
         paths = [
             path.relative_to(root)
-            for path in (root / "recorder").rglob("*")
+            for package in packages
+            for path in (root / package).rglob("*")
             if path.is_file() and ".build" not in path.relative_to(root).parts
         ]
     files = {f"/{path.as_posix()}" for path in paths if ".build" not in path.parts}
-    assert "/recorder/Package.swift" in files
+    for package in packages:
+        assert f"/{package}/Package.swift" in files
+        assert any(path.startswith(f"/{package}/Sources/") for path in files)
+        assert any(path.startswith(f"/{package}/Tests/") for path in files)
     assert files <= include
     assert not any("/.build" in item for item in include)
     assert {"/recorder/PROTOCOL.md", "/recorder/README.md", "/recorder/scripts/smoke.py"} <= files

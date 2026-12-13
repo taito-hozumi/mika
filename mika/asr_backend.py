@@ -18,7 +18,7 @@ from mika.storage import broken_link
 from mika.transcription import Segment
 
 # uv sync removes the extras it is not given, so the command lists every extra Mika uses.
-ASR_SYNC_COMMAND = "uv sync --locked --extra mcp --extra asr"
+ASR_SYNC_COMMAND = "uv sync --locked --extra setup --extra mcp --extra asr"
 ASR_INSTALL_HINT = (
     f"install the asr extra (for example: {ASR_SYNC_COMMAND}; "
     "add --extra search if you also use the local search models)"

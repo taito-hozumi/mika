@@ -283,7 +283,8 @@ def test_missing_asr_package_names_the_install_command(tmp_path, monkeypatch):
     pytest.importorskip("numpy")
     monkeypatch.setitem(sys.modules, "mlx_qwen3_asr", None)
     with pytest.raises(
-        asr_backend.AsrUnavailableError, match="uv sync --locked --extra mcp --extra asr"
+        asr_backend.AsrUnavailableError,
+        match="uv sync --locked --extra setup --extra mcp --extra asr",
     ):
         asr_backend.QwenRecognizer(make_model_dir(tmp_path / "model"))
 

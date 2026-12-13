@@ -74,6 +74,7 @@ def test_plan_and_consent(capsys, tmp_path):
 
 @pytest.mark.parametrize("answer", ["", "no", "yeah", None])
 def test_interactive_no_download(monkeypatch, capsys, answer):
+    monkeypatch.setattr(asr_backend, "missing_modules", lambda names: [])
     tty(monkeypatch, [] if answer is None else [answer])
     result = run(capsys, "--profile", "storage", "--fetch", "vad", code=2)
     assert result["stage"] == "approval"
@@ -299,3 +300,79 @@ def test_build_requires_specific_approval(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(subprocess, "run", build)
     run(capsys, *APPLY, *args)
     assert load_config().record.helper_path == str(package / ".build/release/mika-recorder")
+
+
+@pytest.fixture
+def interactive_helper(monkeypatch, tmp_path):
+    pytest.importorskip("tomlkit")
+    monkeypatch.setattr(recorder, "platform_problem", lambda: None)
+    monkeypatch.setattr(asr_backend, "missing_modules", lambda names: [])
+    monkeypatch.setattr(cli, "_doctor_recording", lambda *_: None)
+    monkeypatch.setattr(integrations, "cli_path", lambda: None)
+    helper = tmp_path / "helper"
+    helper.touch(mode=0o700)
+    return helper
+
+
+def test_interactive_speech_replaces_only_after_confirmation(
+    monkeypatch, capsys, interactive_helper
+):
+    run(capsys, *APPLY, "--profile", "record", "--helper", str(interactive_helper))
+    original = Snapshot.read(load_config().config_path)
+    monkeypatch.setattr(asr_backend, "check_asr_model_dir", lambda path: None)
+    args = ["--profile", "speech", "--local", "asr=/fixture"]
+    # Enable transcription, skip VAD and disable it, skip both search models.
+    replies = ["y", "", "y", "", ""]
+    tty(monkeypatch, [*replies, "n"])
+    result = run(capsys, *args, code=2)
+    assert result["error"] == "Configuration declined"
+    assert Snapshot.read(original.path) == original
+    tty(monkeypatch, [*replies, "y", "y", ""])
+    result = run(capsys, *args)
+    assert set(result["replace_required"]) == {"record.transcribe", "vad.enabled"}
+    assert load_config().record.transcribe and not load_config().vad.enabled
+    assert Path(result["backup"]).read_bytes() == original.content
+
+
+def test_declined_transcription_blocks_before_fetch(monkeypatch, capsys, interactive_helper):
+    run(capsys, *APPLY, "--profile", "record", "--helper", str(interactive_helper))
+    tty(monkeypatch, ["n", "", ""])
+    assert cli.main(["init", "--profile", "speech", "--fetch", "asr,vad"]) == 1
+    err = capsys.readouterr().err
+    assert "record.transcribe is false" in err
+    assert "Reviewed source and license" not in err
+    assert not load_config().record.transcribe
+
+
+def test_interactive_repair_missing_helper(monkeypatch, capsys, interactive_helper):
+    run(capsys, *APPLY, "--profile", "record", "--helper", str(interactive_helper))
+    new = interactive_helper.rename(interactive_helper.with_name("new"))
+    tty(monkeypatch, ["n", str(new), "", "", "y", "y", ""])
+    assert cli.main(["init", "--profile", "record"]) == 0
+    err = capsys.readouterr().err
+    assert "record.helper_path: not an executable file" in err
+    assert f"record.helper_path: '{interactive_helper}' → '{new}'" in err
+    assert load_config().record.helper_path == str(new)
+
+
+@pytest.mark.parametrize("name", ["MIKA_ASR_MODEL_PATH", "MIKA_ASR_MODEL"])
+def test_env_model_is_not_an_existing_file_value(monkeypatch, capsys, name):
+    monkeypatch.setenv(name, "/env/model")
+    result = run(capsys, *STORAGE, "--local", "asr=/new", code=1)
+    assert result["replace_required"] == []
+    assert "Environment override prevents changing asr.model_path" in result["blockers"]
+    assert not load_config().config_path.exists()
+
+
+def test_legacy_file_model_still_requires_replacement(capsys):
+    path = load_config().config_path
+    path.parent.mkdir()
+    path.write_text('[asr]\nmodel = "./old"\n')
+    result = run(capsys, *STORAGE, "--local", "asr=/new", code=2)
+    assert result["replace_required"] == ["asr.model_path"]
+
+
+@pytest.mark.parametrize("flag", ["--helper", "--build-recorder", "--config-sha256"])
+def test_print_mcp_rejects_empty_options(capsys, flag):
+    result = run(capsys, "--print-mcp", "codex", flag, "", code=2)
+    assert "standalone" in result["error"]

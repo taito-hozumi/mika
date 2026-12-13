@@ -254,7 +254,7 @@ def test_record_without_asr_setup_still_saves_audio(helper, capsys):
     assert cli.main(args) == 0
     err = capsys.readouterr().err
     assert "transcription is not set up" in err
-    assert "uv sync --locked --extra mcp --extra asr" in err
+    assert "uv sync --locked --extra setup --extra mcp --extra asr" in err
     assert "model_path" in err
     assert "Recording continues" in err
     assert rows("SELECT state, COUNT(*) FROM chunks GROUP BY state") == [("pending", 2)]

@@ -77,6 +77,8 @@ def _download(asset: Asset, path: Path):
             except HTTPError as exc:
                 exc.close()
                 if attempt < 2 and (exc.code == 429 or 500 <= exc.code < 600):
+                    f.seek(0)
+                    f.truncate(0)
                     time.sleep(2**attempt)
                     continue
             except (OSError, HTTPException, ValueError):
