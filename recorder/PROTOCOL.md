@@ -19,7 +19,40 @@ Target: Apple Silicon, macOS 14.2 or later (`platforms: [.macOS("14.2")]`).
 
   This command shows no dialogs and does not request microphone permission.
   Before macOS 14.2 it reports `"supported":false` and includes a `"reason"`.
-- `mika-recorder record --source mic|system|both --out-dir <absolute-path> [--rotate-seconds 60] [--synthetic <sine|silence>] [--synthetic-hz 440] [--duration <seconds>]`
+- `mika-recorder devices [--mic-device <UID>]` writes one JSON line to stdout and exits with code 0.
+
+  ```json
+  {"event":"devices","inputs":[{"uid":"...","name":"...","transport":"bltn","input_channels":1,"default":true,"usable":true}],"mic":{"uid":"...","name":"...","transport":"bltn","reason":"default","message":"..."}}
+  ```
+
+  `inputs` lists the visible input devices that are alive and have input channels.
+  `input_channels` is `null` for a device whose input channels Core Audio could not
+  read at that moment (it is still listed).
+  `transport` is the four-character Core Audio transport type (`bltn` built-in,
+  `usb `, `blue`/`blea` Bluetooth, `ccwl`/`ccwd` Continuity Camera, `grup`/`fgrp`
+  aggregate, `virt` virtual, and so on; a value that is not printable shows as hex,
+  and `null` means Core Audio did not report it). `usable` is false for devices
+  the helper never opens, even when pinned; such a device also has
+  `unusable_reason`, a sentence saying why (for example that it is an aggregate
+  device, or that its input format is not one the helper takes). `mic` is the
+  microphone `record` would open now, with `--mic-device` as given (see
+  "Microphone selection"), stream formats included: `devices` and `record` (when it
+  starts and when it reopens the microphone) make this decision with the same
+  function. When there is none, `mic` is `null` and `message` explains why: no
+  device qualifies, the pinned device is an aggregate, or the device that would be
+  chosen has input stream formats that are not settled yet (usually in the middle
+  of a change) or input channels Core Audio could not read. In those last cases `record` started at the same moment fails with an
+  `error` carrying the same message, and a reopen while recording retries it; the
+  helper does not move to another microphone instead, because such a device is
+  usually the intended one changing its format, and a microphone chosen at the start
+  is kept for the whole recording. When Core Audio cannot list the devices,
+  `devices` emits `error` and exits with a nonzero status, except with a
+  `--mic-device` UID that has the helper's own private prefix: that is refused
+  before Core Audio is asked anything, so `mic` is `null` with the aggregate
+  message and `inputs` is empty when the list cannot be read. This
+  command only reads device properties, stream formats included: it starts no
+  audio IO, changes no device setting and shows no permission dialog.
+- `mika-recorder record --source mic|system|both --out-dir <absolute-path> [--rotate-seconds 60] [--synthetic <sine|silence>] [--synthetic-hz 440] [--duration <seconds>] [--mic-device <UID>]`
   - `--out-dir` must be an existing absolute directory. The helper opens it
     at startup and rejects a symbolic link as its final path component. Python
     creates and passes `audio/<session-id>/`.
@@ -29,6 +62,161 @@ Target: Apple Silicon, macOS 14.2 or later (`platforms: [.macOS("14.2")]`).
     dialogs. This mode is for tests and end-to-end checks.
   - With `--duration`, the helper stops automatically after the specified
     number of seconds and finalizes its files as it does for SIGINT.
+  - `--mic-device` pins the microphone by its Core Audio device UID, as `devices`
+    lists it. It applies to the `mic` track and is ignored with `--synthetic`.
+    Pinning an aggregate device is an `error`, whatever its input channels (none,
+    or unreadable), when it is hidden, and including the helper's own private
+    aggregate (see "Microphone selection").
+
+## Microphone selection
+
+The helper opens the microphone directly through Core Audio, with an IOProc on
+the chosen device; it never opens the system default input implicitly. Each time
+the `mic` track starts or reopens, it chooses:
+
+1. The device given with `--mic-device`, while it is connected and qualifies.
+2. Otherwise the system default input, if it qualifies as a default. It does not
+   when it is a Continuity Camera microphone (transport `ccwl`, `ccwd` or `ccap`):
+   macOS can move the default input to a nearby iPhone or iPad when headphones
+   disconnect or switch to another device. Bluetooth microphones, aggregate devices
+   and other inputs excluded below also skip to step 3.
+3. Otherwise the built-in microphone, then a wired one (USB, Thunderbolt,
+   FireWire, PCI, AVB), in Core Audio's device order.
+
+What qualifies:
+
+- Continuity Camera microphones are never opened, not even when pinned.
+- Aggregate devices (`grup`, `fgrp`) are never opened as the microphone, whether
+  pinned, the default input or a fallback: their sub-devices can include a
+  Continuity Camera microphone, can be disabled or nested where the helper cannot
+  see them, and can change at any moment. When the default input is an aggregate
+  device, the helper falls back as in step 3 and emits `mic_fallback`. Pinning one
+  with `--mic-device` fails with an `error` ("Aggregate devices are not used as
+  the microphone, because they can include a Continuity Camera microphone. Pass
+  the physical device instead."). This is decided before anything else about the
+  pinned device, so it holds when the aggregate has no input channels, when they
+  cannot be read, and for the helper's own private aggregate: there is no
+  exception that falls back silently. The helper resolves the pinned UID directly
+  through Core Audio, so a hidden aggregate is refused too rather than reported as
+  not connected, and it refuses a UID with its own private prefix before looking
+  it up or listing any device, in `record` and in `devices`. Only an explicit
+  answer that no device has the UID counts as disconnected. If the UID is missing
+  from the visible list and the lookup fails, including when a device is found
+  but its transport cannot be read, `devices` reports `mic` as `null` with the
+  reason. `record` retries this lookup like an unreadable list, without opening
+  a substitute. A resolved hidden device with a known, non-aggregate transport
+  stays out of selection and the fallback message says it is not visible.
+- A device whose transport type is unknown, or could not be read, is never
+  opened: it could be anything, a Continuity microphone included.
+- A device whose input streams are not all linear PCM, 32-bit float, packed, in
+  native byte order, one frame per packet and interleaved within the stream (a
+  non-interleaved stream only when mono) is never opened. The helper reads the
+  stream formats without opening the device, and passes over such a device as
+  it would any other that does not qualify: a pinned one falls back with a note,
+  a default one falls back to the next candidate. A device whose formats are not
+  readable yet (usually in the middle of a change) is not passed over for another
+  microphone, but it cannot be opened now either: when it is the device to open,
+  starting fails with an `error` (and `devices` reports no microphone), while a
+  reopen retries it within its five seconds. The same holds for a device whose
+  input channels Core Audio could not read: that is not the same as having none.
+- Bluetooth microphones (`blue` and `blea`) require `--mic-device <UID>`.
+  Opening a headset microphone can degrade playback and disrupt device switching.
+  Even for a Bluetooth default, automatic selection tries built-in then wired.
+  A successful fallback emits `mic_fallback` and `devices` reports
+  `unusable_default` with the same explanation. With no fallback, microphone
+  recording fails and `devices` reports `mic: null`.
+- HDMI, DisplayPort and AirPlay devices are used only as the default input or
+  when pinned, never as a fallback.
+- A virtual device (`virt`) is used only when pinned with `--mic-device`. Where
+  its audio comes from cannot be checked, so being the system default is not
+  enough: it is used only when the user names it explicitly.
+- The helper's own private aggregate device (for system audio) is never opened
+  as a microphone.
+
+### Starting capture
+
+After microphone authorization, the helper chooses the microphone and reads its
+input layout before starting any audio IO. Only an unreadable device list
+(including the failed UID lookup above) is retried, about every 100 ms for up to
+five seconds. The helper checks the deadline before each attempt, including
+immediately after each wait. Other failures, including an unsettled format,
+end startup immediately.
+
+With `--source both`, system audio starts first. The microphone stays closed
+through any system audio permission prompt. The helper then uses the device ID
+and layout it prepared, without repeating selection or waiting for a device list.
+Immediately before and after starting microphone IO, it checks the device
+directly. Its UID, transport, input channel count, sample rate, stream IDs and
+formats must still match, and the device must still qualify for the chosen use.
+
+Only after all requested inputs start and pass their checks does the helper emit
+`ready`, followed by any `mic_fallback` warning and the normal recording loop.
+If a check fails, the helper discards the unverified microphone capture, stops
+the inputs and finalizes available system audio before reporting `error`.
+It emits no `ready` for a failed start.
+
+### Reopening during recording
+
+A reopen selects the microphone again and performs the same checks around IO.
+If the layout changes during opening or the post-start check fails, the helper
+discards that capture and its audio and can build up to three captures per
+attempt. An unavailable device, unreadable list, unsettled format or device
+change during opening can be retried within the reopen deadline.
+
+The five seconds of a reopen run from when the helper sees the change that
+started it (after reading the audio already captured, and before it stops the old
+microphone and finalizes its file) until the reopened microphone delivers its first
+audio. One deadline check guards every entry: each attempt, each capture an attempt
+builds again (see above), and each attempt after a wait. No attempt starts after
+the five seconds; a microphone whose IO started before them and was kept still gets
+its second for the first audio. If it stops again before that (an
+abnormal IO stop, another change), the helper reopens it within the same five
+seconds rather than starting over. When the five seconds pass without audio, the
+helper ends with an `error`, as when reopening fails; a microphone opened just
+before the deadline gets one more second for its first audio, counted from when its
+IO actually started, however long opening took. The first audio counts by the time
+it arrived from the device, not by when the helper read it: audio that arrived in
+time is accepted even when the helper reads it after the deadline, and audio that
+arrived after the deadline ends the recording with an `error` (that audio is still
+written). These five seconds apply to the microphone track only: a reopened system
+audio track that receives nothing keeps emitting `stalled` as before, because
+system audio is silent while no app plays.
+
+Before reopening, the helper stops the old microphone's IO and removes its IOProc.
+If Core Audio does not confirm both (`AudioDeviceStop` or
+`AudioDeviceDestroyIOProcID` returns an error), the old IOProc might still be
+called: the helper keeps that capture's buffer until it exits, so the IOProc never
+writes into freed memory, does not reopen the microphone, finalizes the audio it
+has and ends with an `error` naming both Core Audio statuses. When recording stops
+normally, the same failure is only written to stderr.
+
+While recording, the helper does not follow changes of the default input: the
+microphone it opened keeps recording when macOS or the user moves the default
+input (macOS does so each time AirPods connect, and to an iPhone when they
+leave), and when other devices arrive or leave. To switch to another input,
+start recording again. The microphone track reopens (`device_changed`), and
+chooses again as above, only when the open device itself changes: it dies or
+leaves, its sample rate, input streams (including a stream replaced by another
+one with the same format) or any stream's format change, it reports a
+significant change (`kAudioDevicePropertyDeviceHasChanged`), or its IO stops
+abnormally. A moment when Core Audio cannot read the device list does not count
+as the microphone leaving: the helper asks the device itself whether it is alive and
+still has the same UID, and keeps recording when it does. When the device cannot
+tell either, the helper asks again about every 100 ms with a single timer
+(notifications that arrive meanwhile join it), and reopens the microphone only if
+it still cannot confirm it after ten of those re-queries, about one second.
+
+When the helper stops a microphone or system audio capture, it removes the property
+listeners it added and disables each of them, whether or not Core Audio confirmed the removal: a listener
+Core Audio keeps after a failed removal does nothing and holds no reference to that
+capture's buffer.
+
+The helper writes the opened microphone (name, transport, channel count and the
+reason) to stderr each time it opens one. When it records from another microphone
+than the pinned device or the default input, it also emits a `mic_fallback`
+warning after `ready`, once until it opens another device or the warning state
+changes: reopening the same device, for a format change for example, does not
+warn again.
 
 ## Recording files
 
@@ -56,8 +244,9 @@ channel count (at least two of the largest batches). Each batch is placed
 contiguously after the previous one, or at the start of the buffer when the end
 has no room; a batch that does not fit is dropped and reported as an `overrun`.
 A single batch may hold at least 8,192 frames or half a second of input,
-whichever is larger. System capture also accounts for the aggregate device's
-reported IOProc buffer sizes when available. The recorder sizes a new ring
+whichever is larger. Microphone and system capture also account for the device's
+reported IOProc buffer sizes, fixed and variable
+(`kAudioDevicePropertyUsesVariableBufferFrameSizes`), when available. The recorder sizes a new ring
 before installing a new callback. The callback copies into the existing buffer
 without allocating or locking. For example, 96 kHz with 18 channels keeps about
 28 MB resident (32 slots of half a second each kept about 110 MB).
@@ -89,6 +278,10 @@ Stdout uses JSON Lines, with one event per line and an immediate flush.
     seconds, either forward or backward.
   - `silent`: the system audio track produced ten continuous seconds of
     zero-valued PCM. This may indicate quiet playback or missing permission.
+  - `mic_fallback`: the microphone track records from another device than the
+    pinned device or the default input, for example because the default input is
+    a Continuity Camera microphone or an aggregate device. The message names both
+    (see "Microphone selection").
 - `{"event":"error","message":"..."}`
   Indicates a fatal error. The helper finalizes any files it can before
   emitting this event and immediately exits with a nonzero status.

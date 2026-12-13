@@ -1,43 +1,6 @@
 #import "RecorderSupport.h"
 #include <stdlib.h>
 
-// AVAudioEngine can raise Objective-C exceptions if the device changes
-// during setup. Catch them here so the recorder can finalize other tracks.
-AVAudioInputNode *mika_microphone_input(
-    AVAudioEngine *engine, AVAudioFormat **format, NSString **failure
-) {
-    @try {
-        AVAudioInputNode *input = engine.inputNode;
-        *format = [input outputFormatForBus:0];
-        return input;
-    } @catch (NSException *exception) {
-        *failure = exception.reason ?: exception.name;
-        return nil;
-    }
-}
-
-NSString *mika_install_microphone_tap(AVAudioInputNode *input, AVAudioNodeTapBlock tap) {
-    @try {
-        [input installTapOnBus:0 bufferSize:1024 format:nil block:tap];
-        return nil;
-    } @catch (NSException *exception) {
-        return exception.reason ?: exception.name;
-    }
-}
-
-NSString *mika_start_microphone_engine(AVAudioEngine *engine) {
-    @try {
-        [engine prepare];
-        NSError *error = nil;
-        if ([engine startAndReturnError:&error]) {
-            return nil;
-        }
-        return error.localizedDescription ?: @"AVAudioEngine could not start.";
-    } @catch (NSException *exception) {
-        return exception.reason ?: exception.name;
-    }
-}
-
 // Swift bridges a closure to a fresh block on each call. Save the exact block
 // registered with Core Audio so listener removal uses the same identity.
 struct MikaPropertyListener {
@@ -67,12 +30,19 @@ MikaPropertyListener *mika_add_property_listener(
     return listener;
 }
 
+// Frees the handle (and releases its block) only when Core Audio removed the listener.
+// On failure the handle stays valid: Core Audio may still hold and call the block, and the
+// caller may keep the handle (and disable what the block calls) instead of freeing it.
 OSStatus mika_remove_property_listener(MikaPropertyListener *listener, dispatch_queue_t queue) {
     AudioObjectPropertyListenerBlock block =
-        (__bridge_transfer AudioObjectPropertyListenerBlock)listener->callback;
+        (__bridge AudioObjectPropertyListenerBlock)listener->callback;
     OSStatus status = AudioObjectRemovePropertyListenerBlock(
         listener->object, &listener->address, queue, block
     );
+    if (status != noErr) {
+        return status;
+    }
+    CFRelease(listener->callback);
     free(listener);
     return status;
 }

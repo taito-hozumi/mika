@@ -24,8 +24,8 @@ Each capture ring is preallocated: 256 slots for callback metadata, and one
 sample buffer of four seconds of input shared by all waiting batches, so its
 memory follows the buffered duration rather than the slot count. A single batch
 may hold at least 8,192 frames or half a second at the input sample rate,
-whichever is larger; system audio also allows the IOProc buffer lengths
-reported by the device.
+whichever is larger. Both microphone and system capture also allow for the
+fixed and variable IOProc buffer sizes reported by the device.
 
 `--rotate-seconds` accepts 1–86400 seconds and defaults to 60. A device
 configuration change (`device_changed`), dropped frames (`overrun`), or
@@ -39,6 +39,52 @@ If the format fails to recover, the helper finalizes available audio and
 reports an error. A multichannel microphone uses the channel with the highest
 energy in each batch at its original gain. System stereo uses the average of
 the left and right channels.
+
+## Microphone selection
+
+The helper uses the microphone pinned with `--mic-device <UID>` while it is
+connected and eligible. Otherwise it tries the system default input. If the
+default is a Bluetooth microphone (`blue` or `blea`), a Continuity Camera
+microphone, or another ineligible input, the helper tries the built-in
+microphone first, then a wired one such as USB. It emits a `mic_fallback`
+warning explaining the switch. If neither is available, recording with a
+microphone fails.
+
+To use a Bluetooth headset such as AirPods, pass its UID with `--mic-device`.
+Opening its microphone can reduce playback quality and disrupt automatic
+switching between devices. Continuity microphones are never opened, nor are devices
+of unknown transport or with an input format the helper cannot take as it is.
+
+Aggregate devices are never opened as the microphone, because they can include a
+Continuity Camera microphone. When the default input is an aggregate device, the
+helper falls back as above; pinning one with `--mic-device` is an error, even
+when it has no input channels, is hidden or is the helper's own. Pin the physical device
+instead.
+
+Virtual devices are used only when pinned: where their audio comes from cannot be
+checked, so the helper uses one only when you name it explicitly.
+
+While recording, the helper does not follow changes of the default input: the
+microphone it opened keeps recording when the default moves, for example to
+AirPods as they connect, and when Core Audio briefly cannot list the devices. To
+switch to another input, start recording again. A device whose input format is in
+the middle of a change, or whose input channels Core Audio cannot read for the
+moment, is not replaced by another microphone: `devices` then shows no microphone
+and `record` cannot start until it settles. A device list Core Audio cannot read
+when recording starts is retried for up to five seconds, before system audio
+starts: the helper chooses the microphone before any audio IO starts, then opens
+system audio and the microphone as before. If Core Audio does not
+confirm that the old microphone stopped before a reopen, the helper keeps its
+buffer, does not reopen, and ends with an error after finalizing its audio.
+
+To see the input devices and the microphone `record` would use, without opening
+any device:
+
+```sh
+recorder/.build/release/mika-recorder devices
+```
+
+See [Microphone selection](PROTOCOL.md#microphone-selection) for the details.
 
 ## Permissions
 

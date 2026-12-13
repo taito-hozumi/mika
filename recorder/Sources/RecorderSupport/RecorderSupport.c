@@ -222,6 +222,33 @@ void mika_ring_mark_changed(MikaAudioRing *ring) {
     atomic_store_explicit(&ring->changed, true, memory_order_relaxed);
 }
 
+void mika_zero_buffers(AudioBufferList *buffers) {
+    if (!buffers) {
+        return;
+    }
+    for (uint32_t i = 0; i < buffers->mNumberBuffers; i++) {
+        AudioBuffer *buffer = &buffers->mBuffers[i];
+        if (buffer->mData && buffer->mDataByteSize) {
+            memset(buffer->mData, 0, buffer->mDataByteSize);
+        }
+    }
+}
+
+OSStatus mika_ring_ioproc(
+    AudioObjectID device, const AudioTimeStamp *now, const AudioBufferList *input,
+    const AudioTimeStamp *input_time, AudioBufferList *output, const AudioTimeStamp *output_time,
+    void *ring
+) {
+    (void)device;
+    (void)now;
+    (void)output_time;
+    mika_zero_buffers(output);
+    if (ring) {
+        mika_ring_push(ring, input, input_time);
+    }
+    return 0;
+}
+
 static sigset_t stop_signals(void) {
     sigset_t signals;
     sigemptyset(&signals);

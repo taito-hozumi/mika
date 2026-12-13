@@ -41,10 +41,12 @@ struct RecordOptions {
     let synthetic: Synthetic?
     let frequency: Double
     let duration: Double?
+    /// The UID of the microphone to record from while it is connected (`--mic-device`).
+    let micDevice: String?
 
     init(_ arguments: [String]) throws {
         let allowed = ["--source", "--out-dir", "--rotate-seconds", "--synthetic",
-                       "--synthetic-hz", "--duration"]
+                       "--synthetic-hz", "--duration", "--mic-device"]
         var values: [String: String] = [:]
         guard arguments.count.isMultiple(of: 2) else {
             throw RecorderError("Each record option requires a value.")
@@ -91,6 +93,7 @@ struct RecordOptions {
         } else {
             duration = nil
         }
+        micDevice = try micDeviceOption(values["--mic-device"])
         directory = try RecordDirectory(path: path)
     }
 }
@@ -154,4 +157,91 @@ func check(_ arguments: [String], output: EventOutput) throws {
         event["reason"] = "macOS 14.2 or later is required."
     }
     try output.emit(event)
+}
+
+func micDeviceOption(_ value: String?) throws -> String? {
+    guard let value else { return nil }
+    guard !value.isEmpty, value.count <= 1024, !value.contains(where: \.isNewline) else {
+        throw RecorderError("--mic-device must be a device UID as listed by mika-recorder devices.")
+    }
+    return value
+}
+
+private func transportValue(_ transport: UInt32?) -> Any {
+    transport.map(AudioTransport.code) ?? NSNull()
+}
+
+func inputDeviceReport(
+    _ devices: [AudioInputCandidate], pinnedUID: String?, pinnedLookup: PinnedLookup = .absent
+) -> [String: Any] {
+    var event: [String: Any] = [
+        "event": "devices",
+        // Devices without input channels are listed for the selection only (so that a
+        // pinned aggregate is refused whatever its channels), not reported as inputs. A
+        // device whose channels could not be read is reported, with `input_channels` null.
+        "inputs": devices.filter { $0.inputChannels != 0 }.map { device in
+            // The most permissive use: what `--mic-device` would allow.
+            let why = MicrophoneSelection.rejection(device, as: .pinned)
+            var input: [String: Any] = [
+                "uid": device.uid, "name": device.name,
+                "transport": transportValue(device.transport),
+                "input_channels": device.inputChannels.map { $0 as Any } ?? NSNull(), "default": device.isDefault,
+                "usable": why == nil,
+            ]
+            if let why {
+                input["unusable_reason"] = "It is never used because \(why)."
+            }
+            return input
+        },
+    ]
+    // The same decision `record` makes when it starts: what it would open now, or nothing
+    // (for example while the device it would choose is changing its format).
+    switch MicrophoneSelection.choose(from: devices, pinnedUID: pinnedUID, pinnedLookup: pinnedLookup) {
+    case .use(let choice):
+        event["mic"] = [
+            "uid": choice.device.uid, "name": choice.device.name,
+            "transport": transportValue(choice.device.transport),
+            "reason": choice.reasonCode, "message": choice.summary,
+        ]
+    case .unavailable(let message), .refused(let message):
+        event["mic"] = NSNull()
+        event["message"] = message
+    }
+    return event
+}
+
+/// Lists input devices and the microphone `record` would open. Reads properties only: it
+/// starts no IO, changes no device setting and shows no permission dialog.
+func devices(_ arguments: [String], output: EventOutput) throws {
+    var pinnedUID: String?
+    switch arguments.count {
+    case 0:
+        break
+    case 2 where arguments[0] == "--mic-device":
+        pinnedUID = try micDeviceOption(arguments[1])
+    default:
+        throw RecorderError("devices accepts only --mic-device <UID>.")
+    }
+    try output.emit(devicesReport(pinnedUID: pinnedUID))
+}
+
+/// The `devices` event. The recorder's own private UIDs are refused before Core Audio is asked
+/// anything: that refusal does not depend on the device list, which is then reported only if
+/// it can be read. Otherwise a list that cannot be read is an error.
+func devicesReport(
+    pinnedUID: String?,
+    list: () -> [InputDevices.Device]? = { InputDevices.visibleDevices() },
+    resolve: (String) -> PinnedLookup = { InputDevices.resolve(uid: $0) }
+) throws -> [String: Any] {
+    if MicrophoneSelection.refusalBeforeLookup(pinnedUID: pinnedUID) != nil {
+        return inputDeviceReport([], pinnedUID: pinnedUID).merging(
+            ["inputs": inputDeviceReport(list()?.map(\.candidate) ?? [], pinnedUID: nil)["inputs"] ?? []]
+        ) { $1 }
+    }
+    guard let devices = list() else {
+        throw RecorderError(MicrophoneSelection.deviceListUnreadableMessage)
+    }
+    return inputDeviceReport(
+        devices.map(\.candidate), pinnedUID: pinnedUID, pinnedLookup: pinnedUID.map(resolve) ?? .absent
+    )
 }

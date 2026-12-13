@@ -89,7 +89,9 @@ final class AudioInbox: @unchecked Sendable {
     let capacity: Int
     private let channels: Int
     private let track: Track
-    private let ring: OpaquePointer
+    /// The C ring. Only the device's IO callback pushes into it (the microphone's C IOProc
+    /// directly, see `mika_ring_ioproc`); it lives as long as this inbox.
+    let ring: OpaquePointer
     private var consumedDrops: UInt64 = 0
 
     /// How much audio the ring holds while the recorder thread is busy (writing or
@@ -102,9 +104,9 @@ final class AudioInbox: @unchecked Sendable {
         track: Track, rate: Double, channels: Int, capacity: UInt32 = AudioInbox.slots,
         maxFrames: UInt32? = nil, totalFrames: UInt32? = nil, deviceBufferFrames: UInt32 = 0
     ) throws {
-        // AVAudioEngine taps may deliver up to 400 ms in one callback. Size the
-        // ring before installing the callback, with headroom for a half second per batch
-        // and room for at least two of the largest batches.
+        // Size the ring before installing the callback, with headroom for a half second
+        // per batch (or the device's reported IO buffer, if larger) and room for at least
+        // two of the largest batches.
         guard let halfSecond = UInt32(exactly: ceil(rate / 2)),
               let buffered = UInt32(exactly: ceil(rate * Self.bufferedSeconds)),
               let channelCount = UInt32(exactly: channels)
@@ -137,6 +139,8 @@ final class AudioInbox: @unchecked Sendable {
     }
 
     var formatChanged: Bool { mika_ring_changed(ring) }
+    /// Whether a batch waits to be read (consumer side only).
+    var hasPending: Bool { mika_ring_peek(ring) != nil }
     var droppedFrames: UInt64 { mika_ring_dropped(ring) }
 
     func markFormatChanged() { mika_ring_mark_changed(ring) }
@@ -160,80 +164,45 @@ final class AudioInbox: @unchecked Sendable {
 }
 
 protocol DeviceCapture: AnyObject {
-    func start() throws -> AudioInbox
-    func stop()
+    /// Initial startup only. Resolve the input without starting IO on any track.
+    func prepareForStart() throws
+    /// `checkDeadline` is the caller's deadline check; a capture runs it at the entry of each
+    /// attempt it makes, and it throws once the deadline has passed.
+    func start(checkDeadline: () throws -> Void) throws -> AudioInbox
+    /// Stops IO and releases the device. Throws `CaptureReleaseFailed` when Core Audio did not
+    /// confirm it: the capture's ring is then kept, and the input must not be reopened.
+    func stop() throws
+    /// When IO started (`mach_continuous_time`, right after `AudioDeviceStart` succeeded),
+    /// once `start` has returned.
+    var startedAt: UInt64 { get }
 }
 
-struct CaptureFormatUnavailable: LocalizedError {
-    let track: Track
-
-    var errorDescription: String? {
-        "The \(track.rawValue) input reports no usable sample rate or channel count."
-    }
-}
-
-final class MicrophoneCapture: DeviceCapture {
-    private let engine = AVAudioEngine()
-    private var tappedInput: AVAudioInputNode?
-    private var observer: NSObjectProtocol?
+extension DeviceCapture {
+    func prepareForStart() throws {}
 
     func start() throws -> AudioInbox {
-        var outputFormat: AVAudioFormat?
-        var failure: NSString?
-        guard let input = mika_microphone_input(engine, &outputFormat, &failure), let format = outputFormat else {
-            throw RecorderError("Could not read the microphone format: \(failure ?? "No audio input is available.")")
-        }
-        let channels = Int(format.channelCount)
-        let rate = format.sampleRate
-        guard channels > 0, rate.isFinite, rate > 0 else {
-            throw CaptureFormatUnavailable(track: .mic)
-        }
-        guard format.commonFormat == .pcmFormatFloat32,
-              format.streamDescription.pointee.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
-        else {
-            throw RecorderError("The microphone did not provide a usable PCM format.")
-        }
+        try start(checkDeadline: {})
+    }
+}
 
-        let inbox = try AudioInbox(track: .mic, rate: rate, channels: channels)
-        observer = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { _ in
-            inbox.markFormatChanged()
-        }
-
-        let installError = mika_install_microphone_tap(input) { buffer, timestamp in
-            let format = buffer.format
-            guard format.sampleRate == rate, format.channelCount == channels,
-                  format.commonFormat == .pcmFormatFloat32,
-                  format.streamDescription.pointee.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
-            else {
-                inbox.markFormatChanged()
-                return
-            }
-            var time = timestamp.audioTimeStamp
-            inbox.copy(buffer.audioBufferList, time: &time)
-        }
-        if let installError {
-            throw RecorderError("Could not install the microphone tap: \(installError)")
-        }
-        tappedInput = input
-        if let startError = mika_start_microphone_engine(engine) {
-            throw RecorderError("Could not start the microphone: \(startError)")
-        }
-        return inbox
+/// A capture that may become available again shortly (the recorder retries it for up to
+/// five seconds while reopening): no usable sample rate or channel count yet, or, for the
+/// microphone, no usable device while the device list settles.
+struct CaptureFormatUnavailable: LocalizedError {
+    enum Kind {
+        /// No usable sample rate, channel count or device yet.
+        case format
+        /// Core Audio could not list devices or resolve an unlisted pin. Only this
+        /// failure is retried during preparation (`TrackSession.prepareForStart`).
+        case deviceList
     }
 
-    func stop() {
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
-            self.observer = nil
-        }
-        if let tappedInput {
-            engine.stop()
-            tappedInput.removeTap(onBus: 0)
-            self.tappedInput = nil
-            engine.reset()
-        }
+    let track: Track
+    var detail: String? = nil
+    var kind = Kind.format
+
+    var errorDescription: String? {
+        detail ?? "The \(track.rawValue) input reports no usable sample rate or channel count."
     }
 }
 
@@ -242,11 +211,17 @@ final class SystemCapture: DeviceCapture {
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var ioProc: AudioDeviceIOProcID?
     private var running = false
+    private(set) var startedAt: UInt64 = 0
 
     private let queue = DispatchQueue(label: "mika.system-capture.properties")
-    private var listeners: [OpaquePointer] = []
+    private let listeners: ListenerSet
 
-    func start() throws -> AudioInbox {
+    init(listenerAPI: PropertyListenerAPI = .coreAudio) {
+        listeners = ListenerSet(api: listenerAPI, queue: queue)
+    }
+
+    func start(checkDeadline: () throws -> Void) throws -> AudioInbox {
+        try checkDeadline()
         var pid = getpid()
         var ownProcess = AudioObjectID(kAudioObjectUnknown)
         var address = Self.address(kAudioHardwarePropertyTranslatePIDToProcessObject)
@@ -287,7 +262,8 @@ final class SystemCapture: DeviceCapture {
         // A tap-only aggregate keeps hardware microphone streams out of the IOProc.
         let composition: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Mika system audio",
-            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            // The prefix keeps the microphone selection from ever opening this device.
+            kAudioAggregateDeviceUIDKey: MicrophoneSelection.privateDeviceUIDPrefix + UUID().uuidString,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceTapListKey: [[
                 kAudioSubTapUIDKey: description.uuid.uuidString,
@@ -316,14 +292,14 @@ final class SystemCapture: DeviceCapture {
         )
         try requireSuccess(AudioDeviceStart(device, ioProc), "Start system audio recording")
         running = true
+        startedAt = mach_continuous_time()
         return inbox
     }
 
+    // The IOProc block holds its inbox, so Core Audio keeps the ring alive for as long as it
+    // keeps the block: a failed stop is only reported, as in protocol v1.
     func stop() {
-        for listener in listeners {
-            reportCleanup(mika_remove_property_listener(listener, queue), "remove Core Audio property listener")
-        }
-        listeners.removeAll()
+        listeners.removeAll { reportCleanup($0, "remove Core Audio property listener") }
         if running {
             reportCleanup(AudioDeviceStop(device, ioProc), "stop aggregate IO")
             running = false
@@ -375,20 +351,16 @@ final class SystemCapture: DeviceCapture {
         }
     }
 
-    private func observe(
-        _ object: AudioObjectID, _ property: AudioObjectPropertyAddress, inbox: AudioInbox
-    ) throws {
-        var property = property
-        guard AudioObjectHasProperty(object, &property) else { return }
-        var status: OSStatus = noErr
-        let listener = mika_add_property_listener(object, &property, queue, { _, _ in
-            inbox.markFormatChanged()
-        }, &status)
-        try requireSuccess(status, "Observe Core Audio property")
-        guard let listener else {
+    /// Through a `ListenerSet`, as for the microphone: once stopped, a listener Core Audio did
+    /// not remove calls nothing and no longer holds the inbox.
+    func observe(_ object: AudioObjectID, _ property: AudioObjectPropertyAddress, inbox: AudioInbox) throws {
+        switch listeners.add(object, property, { inbox.markFormatChanged() }) {
+        case .added, .notSupported:
+            return
+        case .failed(let status):
+            try requireSuccess(status, "Observe Core Audio property")
             throw RecorderError("Core Audio returned no property listener.")
         }
-        listeners.append(listener)
     }
 
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {

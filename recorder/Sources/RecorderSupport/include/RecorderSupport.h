@@ -1,5 +1,6 @@
 #pragma once
 
+#include <CoreAudio/AudioHardwareBase.h>
 #include <CoreAudio/CoreAudioTypes.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -37,6 +38,19 @@ uint64_t mika_ring_dropped(const MikaAudioRing *ring);
 bool mika_ring_changed(const MikaAudioRing *ring);
 void mika_ring_mark_changed(MikaAudioRing *ring);
 
+// Zeroes every output buffer an IOProc was handed (an input-only IOProc normally gets
+// none). Real-time safe: no allocation, no lock.
+void mika_zero_buffers(AudioBufferList *_Nullable buffers);
+
+// An AudioDeviceIOProc for an input device, with the ring as its client data: zeroes any
+// output buffer and pushes the input into the ring. Plain C on the IO thread, so no Swift
+// runtime call (retain, release, metadata lookup) ever runs there.
+OSStatus mika_ring_ioproc(
+    AudioObjectID device, const AudioTimeStamp *now, const AudioBufferList *input,
+    const AudioTimeStamp *input_time, AudioBufferList *output, const AudioTimeStamp *output_time,
+    void *_Nullable ring
+);
+
 int mika_block_stop_signals(void);
 int mika_wait_for_stop_signal(void);
 bool mika_stop_requested(void);
@@ -45,17 +59,8 @@ void mika_request_stop(void);
 #pragma clang assume_nonnull end
 
 #ifdef __OBJC__
-#import <AVFoundation/AVFoundation.h>
+#import <Foundation/Foundation.h>
 #import <CoreAudio/CoreAudio.h>
-
-AVAudioInputNode *_Nullable mika_microphone_input(
-    AVAudioEngine *_Nonnull engine, AVAudioFormat *_Nullable *_Nonnull format,
-    NSString *_Nullable *_Nonnull failure
-);
-NSString *_Nullable mika_install_microphone_tap(
-    AVAudioInputNode *_Nonnull input, AVAudioNodeTapBlock _Nonnull tap
-);
-NSString *_Nullable mika_start_microphone_engine(AVAudioEngine *_Nonnull engine);
 
 typedef struct MikaPropertyListener MikaPropertyListener;
 MikaPropertyListener *_Nullable mika_add_property_listener(
@@ -63,5 +68,6 @@ MikaPropertyListener *_Nullable mika_add_property_listener(
     dispatch_queue_t _Nonnull queue, AudioObjectPropertyListenerBlock _Nonnull callback,
     OSStatus *_Nonnull status
 );
+// On success the handle is freed. On failure it stays valid (Core Audio may still call its block).
 OSStatus mika_remove_property_listener(MikaPropertyListener *_Nonnull listener, dispatch_queue_t _Nonnull queue);
 #endif
