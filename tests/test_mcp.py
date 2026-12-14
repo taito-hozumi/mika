@@ -589,3 +589,87 @@ def test_run_stdio_passes_reranker_settings_and_closes_search(tmp_path, monkeypa
     assert transcripts._load_reranker is load_reranker
     assert (transcripts.reranker_model, transcripts.rerank_candidates) == ("synthetic-reranker", 12)
     assert transcripts.closed
+
+
+def test_stdio_screen_context_opt_in_and_revocation(tmp_path):
+    config = load_config()
+    config.config_path.parent.mkdir(parents=True)
+    with db.open_db(config.db_path) as conn, conn:
+        sid = db.create_session(conn, 100)
+        rid = db.add_recording(conn, sid, "mic.wav", 100, 10, "mic")
+        app = dict(id="org.editor", name="Editor", title="Demo")
+        payload = dict(v=1, layout=1, front=app, screens=[dict(d=1, apps=[app])])
+        conn.execute(
+            "INSERT INTO screen_context(session_id,first_seen,last_seen,payload) VALUES(?,?,?,?)",
+            (sid, 101, 105, json.dumps(payload)),
+        )
+        db.end_session(conn, sid, 110)
+    before = config.db_path.read_bytes()
+    enabled = (
+        "[context]\nenabled=true\nmcp_enabled=true\ntitles_enabled=true\nmcp_titles=true\n"
+        'title_allow_bundle_ids=["org.editor"]\n'
+    )
+
+    async def exercise(errlog):
+        params = StdioServerParameters(
+            command=sys.executable, args=[*COMMAND, str(config.db_path)], env=dict(os.environ)
+        )
+        baseline = None
+        for settings in ("", "[context]\nenabled=true\n", "[context]\nmcp_enabled=true\n", enabled):
+            config.config_path.write_text(settings)
+            with anyio.fail_after(20):
+                async with stdio_client(params, errlog=errlog) as (read, write):
+                    async with ClientSession(read, write) as client:
+                        await client.initialize()
+                        tools = {t.name: t for t in (await client.list_tools()).tools}
+                        tool = tools.pop("get_screen_context", None)
+                        if baseline is None:
+                            baseline = tools
+                        assert tools == baseline
+                        if settings != enabled:
+                            assert tool is None
+                            continue
+                        assert "untrusted" in tool.description
+
+                        async def call(**changes):
+                            args = dict(recording_id=rid, seconds=3) | changes
+                            return await client.call_tool("get_screen_context", args)
+
+                        result = await call()
+                        assert not result.is_error and result.content == []
+                        assert result.structured_content == dict(
+                            recording_id=rid,
+                            seconds=3,
+                            radius=30,
+                            apps={"a": ["Editor", "org.editor"]},
+                            items=[
+                                dict(
+                                    dt=[-2, 2],
+                                    layout=1,
+                                    front="a",
+                                    screens=[dict(d=1, apps=[dict(app="a")])],
+                                )
+                            ],
+                            truncated=False,
+                        )
+                        assert "Demo" in json.dumps(
+                            (await call(include_titles=True)).structured_content
+                        )
+                        for bad in (
+                            dict(seconds=True),
+                            dict(recording_id=True),
+                            dict(radius="1"),
+                            dict(include_titles=1),
+                            dict(radius=61),
+                        ):
+                            assert (await call(**bad)).is_error, bad
+                        config.config_path.write_text(enabled + 'exclude_title_patterns=["Demo"]\n')
+                        assert (
+                            await call(include_titles=True)
+                        ).structured_content == result.structured_content
+                        config.config_path.write_text("")
+                        assert (await call()).is_error
+
+    with (tmp_path / "server.stderr").open("w+") as errlog:
+        anyio.run(exercise, errlog)
+    assert config.db_path.read_bytes() == before

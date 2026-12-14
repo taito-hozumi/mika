@@ -21,14 +21,21 @@ from mika.config import ConfigError, Context, default_toml, load_config, parse_c
 
 def test_config_and_init(monkeypatch):
     monkeypatch.setenv("MIKA_CONTEXT_ENABLED", "true")
+    monkeypatch.setenv("MIKA_CONTEXT_MCP_ENABLED", "true")
+    monkeypatch.setenv("MIKA_CONTEXT_MCP_TITLES", "true")
     config = load_config()
     assert not config.context.enabled
+    assert parse_config({"context": {"mcp_titles": True, "mcp_enabled": True}}, {}).context == (
+        Context(mcp_titles=True, mcp_enabled=True)
+    )
     assert tomllib.loads(default_toml(config))["context"] == dict(
         enabled=False,
         retention_days=0,
         exclude_bundle_ids=[],
         helper_path="",
         titles_enabled=False,
+        mcp_enabled=False,
+        mcp_titles=False,
         title_allow_bundle_ids=[],
         exclude_title_patterns=[],
     )
@@ -68,8 +75,8 @@ def test_config_and_init(monkeypatch):
         dict(exclude_title_patterns=["ok", "["]),
         dict(exclude_title_patterns=["  "]),
         dict(exclude_title_patterns=[False]),
-        dict(mcp_titles=True),
-        dict(mcp_enabled=True),
+        dict(mcp_titles=1),
+        dict(mcp_enabled="true"),
     ],
 )
 def test_invalid_config(bad):
@@ -697,3 +704,149 @@ def test_large_settings_survive_short_pipe_writes(monkeypatch):
         m.setattr(context.os, "write", write)
         capture._send(SimpleNamespace(stdin=SimpleNamespace(fileno=lambda: 1)), payload)
     assert received == payload
+
+
+MCP = replace(TITLES, mcp_enabled=True, mcp_titles=True)
+
+
+@pytest.fixture
+def screen_store(tmp_path):
+    with db.open_db(tmp_path / "store") as conn:
+        sid = db.create_session(conn, 100)
+        rid = db.add_recording(conn, sid, "first.wav", 100, 10, "mic")
+        db.add_recording(conn, sid, "second.wav", 110, 10, "mic")
+        db.end_session(conn, sid, 120)
+
+        def add(first, last, *screens, session=sid, front=APP):
+            payload = dict(
+                v=1,
+                layout=1,
+                front=front,
+                screens=[dict(d=i, apps=apps) for i, apps in enumerate(screens, 1)],
+            )
+            conn.execute(
+                """INSERT INTO screen_context(session_id, first_seen, last_seen, payload)
+                   VALUES(?,?,?,?)""",
+                (session, first, last, json.dumps(payload)),
+            )
+
+        def read(settings=MCP, **changes):
+            args = dict(recording_id=rid, seconds=9) | changes
+            return context.mcp_screen_context(
+                conn, replace(load_config(), context=settings), **args
+            )
+
+        yield conn, add, read
+
+
+def test_mcp_screen_limits_and_time(screen_store, monkeypatch):
+    conn, add, read = screen_store
+    for key, invalid in {
+        "recording_id": [True, 0, -1, 1.0, 999, 2**63],
+        "seconds": [-1, 11, float("nan"), float("inf"), False, "9"],
+        "radius": [-1, 61, float("nan"), float("inf"), True, "1"],
+        "include_titles": [1, "true", None],
+    }.items():
+        for value in invalid:
+            with pytest.raises(ValueError):
+                read(**{key: value})
+    for settings in (replace(MCP, enabled=False), replace(MCP, mcp_enabled=False)):
+        with pytest.raises(ValueError):
+            read(settings)
+    other = db.create_session(conn, 100)
+    add(109, 109, [APP], session=other)
+    db.end_session(conn, other, 120)
+    add(100, 107, [APP])
+    add(108, 108, [APP])
+    add(110, 110, [APP])
+    add(111, 112, [APP])
+    assert read(radius=0) == dict(
+        recording_id=1, seconds=9, radius=0, apps={}, items=[], truncated=False
+    )
+    assert [i["dt"] for i in read(radius=1)["items"]] == [[-1, -1], [1, 1]]
+    result = read(seconds=10, radius=60)
+    assert [i["dt"] for i in result["items"]] == [[0, 0], [1, 2], [-2, -2]]
+    assert result["truncated"]
+    monkeypatch.setattr(context.time, "time", lambda: 86400 + 110)
+    assert [i["dt"] for i in read(replace(MCP, retention_days=1))["items"]] == [[2, 3]]
+    assert len(read()["items"]) == 3
+    conn.execute("UPDATE sessions SET ended_at=NULL")
+    assert read()["items"] == [] and read()["apps"] == {} and not read()["truncated"]
+
+
+def test_mcp_screen_title_policy(screen_store, monkeypatch):
+    _, add, read = screen_store
+    add(
+        105,
+        110,
+        [dict(APP, title="Draft"), dict(APP, id="com.apple.Safari", title="Browser")],
+        [dict(APP, title="secret=Dummy")],
+    )
+    settings = replace(MCP, title_allow_bundle_ids=("org.editor", "com.apple.safari"))
+    assert "title" not in json.dumps(read(settings))
+    result = json.dumps(read(settings, include_titles=True))
+    assert "Draft" in result and "Browser" not in result and "Dummy" not in result
+    for changes in (
+        dict(titles_enabled=False),
+        dict(mcp_titles=False),
+        dict(title_allow_bundle_ids=()),
+        dict(exclude_bundle_ids=("org.editor",)),
+        dict(exclude_title_patterns=("Dra.t",)),
+    ):
+        assert "title" not in json.dumps(read(replace(settings, **changes), include_titles=True))
+    monkeypatch.setattr(context, "regex", None)
+    assert "title" not in json.dumps(read(settings, include_titles=True))
+
+
+def test_mcp_screen_priorities_and_graphemes(screen_store):
+    _, add, read = screen_store
+    cluster = "e\u0301"
+    reader = dict(name="Reader", id="org.reader", title="Reader title")
+    add(109, 109, [reader, dict(APP, id="org.extra"), dict(APP, title=cluster * 49)])
+    add(110, 110, [dict(APP, title="Far")])
+    settings = replace(MCP, title_allow_bundle_ids=("org.editor", "org.reader"))
+    result = read(settings, include_titles=True)
+    assert result["truncated"] and len(result["apps"]) == 2
+    assert result["items"][0]["screens"][0]["apps"] == [
+        dict(app="a", title=cluster * 48),
+        dict(app="b", title="Reader title"),
+    ]
+    assert "Far" not in json.dumps(result)
+    # Match only the shortened form.
+    blocked = replace(settings, exclude_title_patterns=("^" + cluster * 48 + "$",))
+    assert "title" not in read(blocked, include_titles=True)["items"][0]["screens"][0]["apps"][0]
+
+
+def test_mcp_screen_front_across_displays(screen_store):
+    _, add, read = screen_store
+    reader = dict(id="org.reader", name="Reader", title="Reader")
+    add(109, 109, [reader], [dict(reader, title="Second")], [dict(APP, title="Front")])
+    settings = replace(MCP, title_allow_bundle_ids=("org.editor", "org.reader"))
+    result = read(settings, include_titles=True)
+    assert result["truncated"]
+    screens = result["items"][0]["screens"]
+    assert [s["apps"][0].get("title") for s in screens] == ["Reader", None, "Front"]
+
+
+@pytest.mark.parametrize("width, remaining", [(40, 3), (95, 2), (245, 1)])
+def test_mcp_screen_byte_budget(screen_store, width, remaining):
+    _, add, read = screen_store
+    apps = [dict(APP, title="あ" * 48), dict(APP, id="org.reader", title="い" * 48)]
+    apps += [dict(name="名" * 42, id=f"org.{i}." + "x" * width) for i in range(6)]
+    for at in (108, 109, 110):
+        add(at, at, apps[:2], apps[2:4], apps[4:6], apps[6:])
+    result = read(
+        replace(MCP, title_allow_bundle_ids=("org.editor", "org.reader")), include_titles=True
+    )
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
+    assert len(encoded) <= 2048 and result["truncated"]
+    items = result["items"]
+    assert [i["dt"] for i in items] == [[0, 0], [-1, -1], [1, 1]][:remaining]
+    refs = [a for item in items for screen in item["screens"] for a in screen["apps"]]
+    assert set(result["apps"]) == {a["app"] for a in refs}
+    assert items[0]["front"] == "a"
+    if remaining == 1:
+        assert len(refs) < 8
+    else:
+        assert len(refs) == 8 * remaining
+    assert not any("title" in a for a in refs)

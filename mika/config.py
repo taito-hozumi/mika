@@ -88,6 +88,8 @@ class Context:
     titles_enabled: bool = False
     title_allow_bundle_ids: tuple[str, ...] = ()
     exclude_title_patterns: tuple[str, ...] = ()
+    mcp_enabled: bool = False
+    mcp_titles: bool = False
 
 
 @dataclass(frozen=True)
@@ -357,6 +359,8 @@ def parse_config(raw: dict, env: Mapping[str, str]) -> Config:
 
 
 _DEFAULT_COMMENTS = {
+    "context.mcp_enabled": "Expose app data to MCP clients, which may send them off-device.",
+    "context.mcp_titles": "Allow explicit MCP requests for permitted window titles.",
     "context.enabled": "During recording, save front and visible app names and IDs locally.",
     "context.titles_enabled": "Window titles need the context extra and Accessibility permission.",
     "context.title_allow_bundle_ids": "Empty list or known browsers keep names only.",

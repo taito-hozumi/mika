@@ -447,6 +447,10 @@ def _context_status(config: Config) -> str:
             level = "Lv.1 (install the context extra for titles)"
         else:
             level = f"Lv.2 configured ({len(allowed)} allowed for titles)"
+    if config.context.mcp_enabled:
+        level += ", MCP enabled"
+        if config.context.mcp_titles and allowed and context.regex is not None:
+            level += " (titles on request)"
     return f"Screen context: enabled, helper {helper}, {count} saved intervals, {level}"
 
 

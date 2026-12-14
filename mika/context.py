@@ -402,6 +402,141 @@ def read_context(
     return items
 
 
+def mcp_screen_context(
+    conn, config: Config, *, recording_id: int, seconds: float, radius=30, include_titles=False
+) -> dict:
+    settings = config.context
+    if not (settings.enabled and settings.mcp_enabled):
+        raise ValueError("screen context is disabled for MCP")
+    if type(recording_id) is not int or not 0 < recording_id < 2**63:
+        raise ValueError("recording_id must be a positive integer in SQLite range")
+    if type(include_titles) is not bool:
+        raise ValueError("include_titles must be a boolean")
+    if type(radius) not in (int, float) or not 0 <= radius <= 60:
+        raise ValueError("radius must be in 0..60")
+    recording = conn.execute(
+        """SELECT r.session_id, r.started_at, r.duration_seconds, s.ended_at
+           FROM recordings r JOIN sessions s ON s.id=r.session_id WHERE r.id=?""",
+        (recording_id,),
+    ).fetchone()
+    if recording is None:
+        raise ValueError("unknown recording")
+    session_id, start, duration, ended = recording
+    if (
+        type(seconds) not in (int, float)
+        or not 0 <= seconds <= duration
+        or not math.isfinite(seconds)
+    ):
+        raise ValueError("seconds must be finite and within the recording")
+    result = dict(
+        recording_id=recording_id,
+        seconds=seconds,
+        radius=radius,
+        apps={},
+        items=[],
+        truncated=False,
+    )
+    if ended is None:
+        return result
+
+    t = start + seconds
+    days = settings.retention_days
+    cutoff = time.time() - days * 86400 if days else -math.inf
+    # The fourth row detects overflow. Stored intervals span at most 300 seconds.
+    rows = conn.execute(
+        """SELECT first_seen, last_seen, payload FROM screen_context
+           WHERE session_id=? AND first_seen>? AND first_seen BETWEEN ? AND ? AND last_seen>=?
+           ORDER BY max(first_seen-?, ?-last_seen, 0), first_seen LIMIT 4""",
+        (session_id, cutoff, t - radius - 300, t + radius, t - radius, t, t),
+    ).fetchall()
+    result["truncated"] = len(rows) > 3
+    keys = {}
+
+    def app_key(app):
+        identity = (app["name"], app["id"])
+        if identity not in keys:
+            # At most 3 intervals x (1 front + 4 screens x 2 apps) = 27 keys.
+            key = chr(ord("a") + len(keys)) if len(keys) < 26 else "aa"
+            keys[identity] = key
+            result["apps"][key] = list(identity)
+        return keys[identity]
+
+    titled = []
+    for first, last, payload in rows[:3]:
+        data = json.loads(payload, object_pairs_hook=_unique)
+        front = app_key(data["front"])
+        screens = []
+        result["items"].append(
+            dict(dt=[first - t, last - t], layout=data["layout"], front=front, screens=screens)
+        )
+        result["truncated"] |= data.get("truncated", False)
+        candidates = []
+        for screen in data["screens"]:
+            apps = screen["apps"]
+            if len(apps) > 2:
+                result["truncated"] = True
+                apps = sorted(apps, key=lambda a: a["id"].lower() != data["front"]["id"].lower())
+            entries = []
+            screens.append(dict(d=screen["d"], apps=entries))
+            for app in apps[:2]:
+                entry = dict(app=app_key(app))
+                entries.append(entry)
+                if (
+                    include_titles
+                    and settings.mcp_titles
+                    and "title" in app
+                    and _valid_title(app, settings)
+                ):
+                    candidates.append((entry, app))
+
+        for entry, app in sorted(candidates, key=lambda pair: pair[0]["app"] != front):
+            if len(titled) == 2:
+                result["truncated"] = True
+                break
+            title = app["title"]
+            clusters = regex.findall(r"\X", title)
+            if len(clusters) > 48:
+                result["truncated"] = True
+                title = "".join(clusters[:48]).rstrip()
+                if not _valid_title(dict(app, title=title), settings):
+                    continue
+            entry["title"] = title
+            titled.append(entry)
+
+    _fit_screen_context(result, titled)
+    return result
+
+
+def _fit_screen_context(result, titled):
+    items = result["items"]
+    while len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) > 2048:
+        result["truncated"] = True
+        if titled:
+            del titled.pop()["title"]
+            continue
+        if len(items) > 1:
+            items.pop()
+        else:
+            # Keep front references even when the front app is last on a display.
+            screens = items[0]["screens"]
+            for screen in reversed(screens):
+                apps = screen["apps"]
+                if not apps:
+                    screens.remove(screen)
+                    break
+                if apps[-1]["app"] != items[0]["front"]:
+                    apps.pop()
+                    break
+                if len(apps) > 1:
+                    apps.pop(0)
+                    break
+            else:
+                raise ValueError("screen context exceeds size limit")
+        used = {item["front"] for item in items}
+        used.update(app["app"] for item in items for s in item["screens"] for app in s["apps"])
+        result["apps"] = {key: value for key, value in result["apps"].items() if key in used}
+
+
 def find_helper(config: Config) -> Path | None:
     if config.context.helper_path:
         path = Path(config.context.helper_path).absolute()
