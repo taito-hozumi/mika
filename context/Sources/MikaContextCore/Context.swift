@@ -140,7 +140,7 @@ package struct Policy {
     }
 
     private func matches(_ id: String, _ roots: [String]) -> Bool {
-        roots.contains { id == $0 || id.hasPrefix($0 + ".") }
+        roots.contains { id == $0 || id.hasPrefix($0 + ".") || id.hasPrefix($0 + "-") }
     }
 
     private func hidden(_ app: App, owner: String = "") -> Bool {

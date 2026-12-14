@@ -26,8 +26,10 @@ struct Accessibility: AXSource {
 
     func windows(_ pid: Int32, limit: Int) throws -> [AXUIElement] {
         var values: CFArray?
-        try check(AXUIElementCopyAttributeValues(AXUIElementCreateApplication(pid),
-                                                kAXWindowsAttribute as CFString, 0, limit, &values))
+        let status = AXUIElementCopyAttributeValues(AXUIElementCreateApplication(pid),
+                                                kAXWindowsAttribute as CFString, 0, limit, &values)
+        if status == .noValue || status == .attributeUnsupported { return [] }
+        try check(status)
         guard let list = values as? [AnyObject],
               list.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() })
         else { throw AXFailure.unavailable }

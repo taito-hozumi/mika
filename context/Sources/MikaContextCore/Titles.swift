@@ -39,8 +39,18 @@ package struct TitlePolicy {
     func allows(_ app: App) -> Bool { allowed.contains(app.id.lowercased()) && app.pid > 0 }
 
     private func clean(_ text: String) -> String {
-        let scalars = text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
-        return String(scalars).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var result = ""
+        var space = false
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                space = !result.isEmpty
+            } else if !CharacterSet.controlCharacters.contains(scalar) {
+                if space { result.append(" ") }
+                result.unicodeScalars.append(scalar)
+                space = false
+            }
+        }
+        return result
     }
 
     func sanitize(_ value: Any?) -> String? {
@@ -57,7 +67,7 @@ package struct TitlePolicy {
             if title.utf8.count + character.utf8.count > 512 { break }
             title.append(character)
         }
-        title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        title = clean(title)
         guard !title.isEmpty, !blocked(title), !blocked(clean(title.precomposedStringWithCompatibilityMapping))
         else { return nil }
         return title

@@ -252,6 +252,28 @@ final class TitleTests: XCTestCase {
         }
     }
 
+    func testFocusedWithoutWindowList() {
+        ax.listed = [:]
+        XCTAssertEqual(read().front.title, "Draft")
+    }
+
+    func testPrivateHelperPrefixes() {
+        for suffix in [".helper", "-helper"] {
+            let app = App("com.apple.Passwords" + suffix, "Helper", pid: 2)!
+            XCTAssertNil(snapshot([Window(full, app)], front: app))
+        }
+    }
+
+    func testScalarWhitespaceAndRedaction() {
+        let filter = TitlePolicy(enabled: true, allow: [editor.id], patterns: [#"Confidential\sProject"#])!
+        XCTAssertNil(filter.sanitize("Be\u{200B}arer\tSecretToken"))
+        XCTAssertNil(filter.sanitize("Confiden\u{200B}tial\nProject"))
+        XCTAssertEqual(filter.sanitize("a  \u{0301}b"), "a \u{0301}b")
+        XCTAssertEqual(filter.sanitize("a\r\n\u{85}\u{2028}\u{2029}\u{a0}b"), "a b")
+        let prefix = String(repeating: "a", count: 119)
+        XCTAssertEqual(filter.sanitize(prefix + " b"), prefix)
+    }
+
     func testSanitizeBeforeTruncatingAndEncoding() throws {
         let prefix = String(repeating: "a", count: 130)
         let blocked: [Any] = [123, "", " \u{202e} ", String(repeating: "あ", count: 1366),

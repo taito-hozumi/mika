@@ -175,18 +175,34 @@ def end(
             if session is None:
                 raise ValueError(f"unknown session ID {session_id}")
             raise ValueError(f"session {session_id} already ended at a different time")
-        # Empty/interrupted sessions may have observations without any finalized audio.
-        # Keep only observations whose endpoints belong to valid recordings of this session.
-        for endpoint in ("first_seen", "last_seen"):
-            conn.execute(
-                f"""DELETE FROM screen_context WHERE session_id=? AND NOT EXISTS (
-                    SELECT 1 FROM recordings r WHERE r.session_id=screen_context.session_id
-                    AND r.duration_seconds>0
-                    AND screen_context.{endpoint} BETWEEN r.started_at
-                                                      AND r.started_at+r.duration_seconds
-                )""",
-                (session_id,),
+        # Only finalized audio counts, including when recovery discards a partial WAV.
+        conn.execute(
+            """DELETE FROM screen_context WHERE session_id=? AND NOT EXISTS (
+                SELECT 1 FROM recordings r WHERE r.session_id=screen_context.session_id
+                AND r.duration_seconds>0
+                AND screen_context.first_seen <= r.started_at+r.duration_seconds
+                AND screen_context.last_seen >= r.started_at
+            )""",
+            (session_id,),
+        )
+        bounds = conn.execute(
+            """SELECT s.id, max(s.first_seen, min(r.started_at)) AS first,
+                      min(s.last_seen, max(r.started_at+r.duration_seconds)) AS last
+               FROM screen_context s JOIN recordings r ON r.session_id=s.session_id
+               WHERE s.session_id=? AND r.duration_seconds>0
+                 AND s.first_seen <= r.started_at+r.duration_seconds
+                 AND s.last_seen >= r.started_at
+               GROUP BY s.id HAVING first != s.first_seen OR last != s.last_seen""",
+            (session_id,),
+        ).fetchall()
+        for row_id, first, last in bounds:
+            # Preserve an existing observation at the same start when clipping a gap.
+            updated = conn.execute(
+                "UPDATE OR IGNORE screen_context SET first_seen=?, last_seen=? WHERE id=?",
+                (first, last, row_id),
             )
+            if not updated.rowcount:
+                conn.execute("DELETE FROM screen_context WHERE id=?", (row_id,))
         return session_id
 
 

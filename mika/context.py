@@ -92,7 +92,28 @@ _FORBIDDEN = re.compile(
 
 
 def _excluded(key: str, excluded) -> bool:
-    return key in excluded or any(key == root or key.startswith(root + ".") for root in _PRIVATE)
+    return key in excluded or any(
+        key == root or key.startswith((root + ".", root + "-")) for root in _PRIVATE
+    )
+
+
+def _excluded_app(app, settings: Context, excluded=()) -> bool:
+    key = app["id"].lower()
+    if _excluded(key, settings.exclude_bundle_ids) or key in excluded:
+        return True
+    name = app["name"].lower()
+    return name in (
+        "securityagent",
+        "coreauthui",
+        "authorizationhost",
+        "loginwindow",
+        "screensaverengine",
+        "screensaver",
+        "mika",
+    ) or any(
+        name == x or name.startswith(x + " ")
+        for x in ("1password", "bitwarden", "keychain access", "passwords")
+    )
 
 
 def title_apps(settings: Context) -> set[str]:
@@ -117,20 +138,6 @@ def _valid_title(app, settings: Context) -> bool:
         or len(title.encode()) > 512
         or title != " ".join(title.split())
         or len(regex.findall(r"\X", title)) > 120
-    ):
-        return False
-    name = app["name"].lower()
-    if name in (
-        "securityagent",
-        "coreauthui",
-        "authorizationhost",
-        "loginwindow",
-        "screensaverengine",
-        "screensaver",
-        "mika",
-    ) or any(
-        name == x or name.startswith(x + " ")
-        for x in ("1password", "bitwarden", "keychain access", "passwords")
     ):
         return False
     normalized = " ".join(unicodedata.normalize("NFKC", title).split())
@@ -160,15 +167,15 @@ def _app(app, excluded, settings):
     if not isinstance(bundle, str) or not _BUNDLE.fullmatch(bundle):
         raise ValueError("invalid bundle ID")
     key = bundle.lower()
-    if _excluded(key, excluded) or key in settings.exclude_bundle_ids:
-        raise ValueError("excluded app")
     if (
         not isinstance(name, str)
         or not name.strip()
+        or any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zp", "Zl") for c in name)
         or len(name.encode()) > 128
-        or any(unicodedata.category(c) in ("Cc", "Cf", "Zp", "Zl") for c in name)
     ):
         raise ValueError("invalid app name")
+    if _excluded_app(app, settings, excluded):
+        raise ValueError("excluded app")
     if "title" in app and not _valid_title(app, settings):
         raise ValueError("invalid title")
     return key
@@ -394,7 +401,12 @@ def read_context(
     items = []
     for first, last, payload in rows:
         item = json.loads(payload, object_pairs_hook=_unique)
-        apps = [item["front"]] + [app for screen in item["screens"] for app in screen["apps"]]
+        if _excluded_app(item["front"], settings):
+            continue
+        apps = [item["front"]]
+        for screen in item["screens"]:
+            screen["apps"] = [app for app in screen["apps"] if not _excluded_app(app, settings)]
+            apps.extend(screen["apps"])
         for app in apps:
             if "title" in app and not _valid_title(app, settings):
                 del app["title"]
@@ -442,37 +454,41 @@ def mcp_screen_context(
     t = start + seconds
     days = settings.retention_days
     cutoff = time.time() - days * 86400 if days else -math.inf
-    # The fourth row detects overflow. Stored intervals span at most 300 seconds.
+    # The fourth visible row detects overflow. Stored intervals span at most 300 seconds.
     rows = conn.execute(
         """SELECT first_seen, last_seen, payload FROM screen_context
            WHERE session_id=? AND first_seen>? AND first_seen BETWEEN ? AND ? AND last_seen>=?
-           ORDER BY max(first_seen-?, ?-last_seen, 0), first_seen LIMIT 4""",
+           ORDER BY max(first_seen-?, ?-last_seen, 0), first_seen""",
         (session_id, cutoff, t - radius - 300, t + radius, t - radius, t, t),
-    ).fetchall()
-    result["truncated"] = len(rows) > 3
+    )
     keys = {}
 
     def app_key(app):
         identity = (app["name"], app["id"])
         if identity not in keys:
             # At most 3 intervals x (1 front + 4 screens x 2 apps) = 27 keys.
-            key = chr(ord("a") + len(keys)) if len(keys) < 26 else "aa"
+            key = chr(ord("a") + len(keys)) if len(keys) < 26 else f"a{len(keys) - 26}"
             keys[identity] = key
             result["apps"][key] = list(identity)
         return keys[identity]
 
     titled = []
-    for first, last, payload in rows[:3]:
+    for first, last, payload in rows:
         data = json.loads(payload, object_pairs_hook=_unique)
+        if _excluded_app(data["front"], settings):
+            continue
+        if len(result["items"]) == 3:
+            result["truncated"] = True
+            break
         front = app_key(data["front"])
         screens = []
         result["items"].append(
             dict(dt=[first - t, last - t], layout=data["layout"], front=front, screens=screens)
         )
-        result["truncated"] |= data.get("truncated", False)
+        result["truncated"] |= data.get("truncated", False) or len(data["screens"]) > 4
         candidates = []
-        for screen in data["screens"]:
-            apps = screen["apps"]
+        for screen in data["screens"][:4]:
+            apps = [app for app in screen["apps"] if not _excluded_app(app, settings)]
             if len(apps) > 2:
                 result["truncated"] = True
                 apps = sorted(apps, key=lambda a: a["id"].lower() != data["front"]["id"].lower())
@@ -598,7 +614,7 @@ class Capture:
                             line = stream.readline(MAX_LINE + 1)
                         continue
                     try:
-                        self.pending.put_nowait((line, time.monotonic(), gap))
+                        self.pending.put_nowait((line, time.monotonic(), gap, time.time()))
                         gap = False
                     except queue.Full:
                         gap = True
@@ -660,7 +676,10 @@ class Capture:
                     self._send(process, b"stop\n")
                 except OSError:
                     pass
-                process.stdin.close()
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
                 try:
                     process.wait(timeout=max(0, self.deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
@@ -711,7 +730,7 @@ class Capture:
                 self._send(process, b"ping\n")
                 heartbeat = time.monotonic() + 5
             try:
-                line, tick, gap = self.pending.get(timeout=0.05)
+                line, tick, gap, received_at = self.pending.get(timeout=0.05)
             except queue.Empty:
                 continue
             if self.closed.is_set():
@@ -723,7 +742,7 @@ class Capture:
                     line,
                     self.run,
                     self.session.started_at,
-                    time.time(),
+                    now=received_at,
                     settings=self.config.context,
                 )
                 conn = self._connect()

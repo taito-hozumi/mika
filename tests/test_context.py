@@ -11,6 +11,7 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from legacy_db import create_v4_database
@@ -622,12 +623,13 @@ def test_history_rechecks_policy_and_cli(capsys):
             Context(),
             replace(TITLES, titles_enabled=False),
             replace(TITLES, title_allow_bundle_ids=()),
-            replace(TITLES, exclude_bundle_ids=("org.editor",)),
             replace(TITLES, exclude_title_patterns=("Dra.t",)),
         ]:
             items = context.read_context(conn, session_id=sid, settings=settings)
             assert items[0]["front"] == APP
             assert items[0]["screens"][0]["apps"] == [APP]
+        excluded = replace(TITLES, exclude_bundle_ids=("org.editor",))
+        assert context.read_context(conn, session_id=sid, settings=excluded) == []
         assert conn.execute("SELECT payload FROM screen_context").fetchone()[0] == sample.payload
     args = ["context", "show", "--session", str(sid)]
     assert cli.main(args) == 0
@@ -663,6 +665,11 @@ def test_history_rejects_unsafe_legacy_titles(tmp_path):
         )
         context.Intervals(session).add(conn, context.Sample(1, 100, json.dumps(data)), 0)
         items = context.read_context(conn, session_id=session.session_id, settings=settings)
+        assert items == []
+        data["front"] = APP
+        conn.execute("UPDATE screen_context SET payload=?", (json.dumps(data),))
+        items = context.read_context(conn, session_id=session.session_id, settings=settings)
+        assert len(items[0]["screens"][0]["apps"]) == 2
         assert "title" not in json.dumps(items)
 
 
@@ -790,10 +797,11 @@ def test_mcp_screen_title_policy(screen_store, monkeypatch):
         dict(titles_enabled=False),
         dict(mcp_titles=False),
         dict(title_allow_bundle_ids=()),
-        dict(exclude_bundle_ids=("org.editor",)),
         dict(exclude_title_patterns=("Dra.t",)),
     ):
         assert "title" not in json.dumps(read(replace(settings, **changes), include_titles=True))
+    excluded = read(replace(settings, exclude_bundle_ids=("org.editor",)), include_titles=True)
+    assert excluded["items"] == [] and excluded["apps"] == {} and not excluded["truncated"]
     monkeypatch.setattr(context, "regex", None)
     assert "title" not in json.dumps(read(settings, include_titles=True))
 
@@ -850,3 +858,169 @@ def test_mcp_screen_byte_budget(screen_store, width, remaining):
     else:
         assert len(refs) == 8 * remaining
     assert not any("title" in a for a in refs)
+
+
+def test_history_filters_before_limits(screen_store):
+    conn, add, read = screen_store
+    hidden = dict(id="org.hidden", name="Hidden")
+    private = dict(id="org.other", name="Bitwarden Desktop")
+    visible = dict(id="org.notes", name="Notes")
+    settings = replace(MCP, exclude_bundle_ids=("org.hidden",))
+    for at, front in enumerate([hidden, private, hidden, private], 108):
+        add(at, at, [APP], front=front)
+    for at in (104, 105, 106):
+        add(at, at, [hidden, private, visible, APP])
+    items = context.read_context(conn, session_id=1, settings=settings)
+    assert [i["screens"][0]["apps"] for i in items] == [[visible, APP]] * 3
+    result = read(settings)
+    assert [i["dt"] for i in result["items"]] == [[-3, -3], [-4, -4], [-5, -5]]
+    assert result["apps"] == {"a": [APP["name"], APP["id"]], "b": ["Notes", "org.notes"]}
+    assert not result["truncated"]
+    add(103, 103, [APP])
+    assert read(settings)["truncated"]
+
+
+def test_mcp_app_keys_and_display_limit(screen_store):
+    _, add, read = screen_store
+    for i in range(3):
+        apps = [dict(id=f"x{i}{j}", name="X") for j in range(11)]
+        add(107 + i, 107 + i, *(apps[j : j + 2] for j in range(1, 11, 2)), front=apps[0])
+    result = read()
+    assert result["truncated"]
+    assert all(len(item["screens"]) == 4 for item in result["items"])
+    assert len(result["apps"]) == 27 and result["apps"]["a0"] == ["X", "x08"]
+
+
+def test_wire_private_apps_and_surrogates():
+    for name in (
+        "SecurityAgent",
+        "1Password 8",
+        "Bitwarden",
+        "Keychain Access",
+        "Passwords",
+        "Mika",
+    ):
+        with pytest.raises(ValueError, match="excluded app"):
+            sample(front=dict(APP, name=name))
+    for suffix in (".helper", "-helper"):
+        with pytest.raises(ValueError, match="excluded app"):
+            sample(front=dict(APP, id="com.apple.Passwords" + suffix))
+    with pytest.raises(ValueError, match="invalid app name"):
+        sample(front=dict(APP, name="bad\ud800"))
+
+
+def test_scalar_title_contract():
+    settings = replace(TITLES, exclude_title_patterns=(r"Confidential\sProject",))
+    for title in (
+        "Be\u200barer\tSecretToken",
+        "Confiden\u200btial\nProject",
+        "Bearer SecretToken",
+        "Confidential Project",
+        "a  \u0301b",
+    ):
+        with pytest.raises(ValueError, match="invalid title"):
+            titled(title, settings)
+    assert json.loads(titled("a \u0301b").payload)["front"]["title"] == "a \u0301b"
+
+
+def test_end_clips_audio_edges_and_preserves_existing_start():
+    config = load_config()
+    sid = ingest.start(config, 100)
+    with db.open_db(config.db_path) as conn, conn:
+        db.add_recording(conn, sid, "first.wav", 101, 60, "mic")
+        db.add_recording(conn, sid, "second.wav", 162, 60, "mic")
+        conn.executemany(
+            "INSERT INTO screen_context(session_id,first_seen,last_seen,payload) VALUES(?,?,?,?)",
+            [
+                (sid, first, last, "{}")
+                for first, last in [
+                    (100, 100.5),
+                    (100.9, 161.003),
+                    (161.1, 161.9),
+                    (161.5, 180),
+                    (162, 170),
+                    (171, 222.004),
+                    (225, 226),
+                ]
+            ],
+        )
+    ingest.end(config, sid, 226)
+    with db.open_db(config.db_path) as conn:
+        assert ranges(conn) == [(101, 161), (162, 170), (171, 222)]
+
+
+def test_recovery_clips_partial_tail(write_wav):
+    config = load_config()
+    config.audio_dir.mkdir(parents=True)
+    sid, fd, start, _ = recorder._create_session(config)
+    try:
+        directory = config.audio_dir / str(sid)
+        ms = int(start * 1000) + 1
+        write_wav(directory / f"mic-{ms}-000001.wav", 16000)
+        (directory / f".mic-{ms + 1000}-000002.wav.partial").touch()
+        with db.open_db(config.db_path) as conn, conn:
+            conn.execute(
+                "INSERT INTO screen_context(session_id,first_seen,last_seen,payload) "
+                "VALUES(?,?,?,?)",
+                (sid, start + 0.1, start + 2, "{}"),
+            )
+    finally:
+        os.close(fd)
+    assert recorder.recover_sessions(config) == 1
+    with db.open_db(config.db_path) as conn:
+        assert ranges(conn) == [(start + 0.1, ms / 1000 + 1)]
+
+
+def test_queue_time_is_not_sample_age(monkeypatch):
+    capture = context.Capture(load_config(), lambda _: None)
+    with db.open_db(capture.config.db_path) as conn:
+        capture.session = new_session(conn)
+    monkeypatch.setattr(context.time, "time", lambda: 100)
+    capture._read(io.BytesIO(event(run=capture.run)))
+    capture.closed.clear()
+    capture.warn = pytest.fail
+    monkeypatch.setattr(context.time, "time", lambda: 110)
+
+    def add(self, conn, sample, tick, closed):
+        assert sample.at == 100
+        closed.set()
+
+    monkeypatch.setattr(context.Intervals, "add", add)
+    capture._consume(None)
+
+
+def test_close_error_still_reaps_helper(monkeypatch):
+    capture = context.Capture(load_config(), pytest.fail)
+    with db.open_db(capture.config.db_path) as conn:
+        capture.session = new_session(conn)
+    process = Mock()
+    process.stdin.close.side_effect = BrokenPipeError
+    hooks = Mock()
+    monkeypatch.setattr(context, "find_helper", lambda _: "helper")
+    monkeypatch.setattr(context.subprocess, "Popen", Mock(return_value=process))
+    monkeypatch.setattr(context, "atexit", hooks)
+    monkeypatch.setattr(os, "set_blocking", Mock())
+    monkeypatch.setattr(threading.Thread, "start", Mock())
+    monkeypatch.setattr(capture, "_send", Mock())
+    monkeypatch.setattr(capture, "_consume", Mock())
+    capture._run()
+    process.stdin.close.assert_called_once()
+    process.wait.assert_called_once()
+    hooks.unregister.assert_called_once_with(hooks.register.call_args.args[0])
+
+
+def test_end_without_valid_audio_ignores_other_sessions():
+    config = load_config()
+    sid = ingest.start(config, 100)
+    other = ingest.start(config, 100)
+    with db.open_db(config.db_path) as conn, conn:
+        db.add_recording(conn, sid, "empty.wav", 150, 0, "mic")
+        db.add_recording(conn, other, "other.wav", 100, 300, "mic")
+        conn.executemany(
+            """INSERT INTO screen_context(session_id, first_seen, last_seen, payload)
+               VALUES(?,100,400,'{}')""",
+            [(sid,), (other,)],
+        )
+    ingest.end(config, sid, 400)
+    with db.open_db(config.db_path) as conn:
+        assert [r[0] for r in conn.execute("SELECT session_id FROM screen_context")] == [other]
