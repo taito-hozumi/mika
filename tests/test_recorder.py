@@ -849,7 +849,7 @@ def test_helper_version_and_segment_tracks_are_checked(helper, monkeypatch, caps
     monkeypatch.setenv("FAKE_RECORDER_VERSION", "0.0.9")
     args = ["record", "--helper", str(helper), "--duration", "0.1", "--no-transcribe"]
     assert cli.main(args) == 0
-    assert "reports version '0.0.9', but this Mika expects 0.2.0" in capsys.readouterr().err
+    assert "reports version '0.0.9', but this Mika expects 0.3.0" in capsys.readouterr().err
     monkeypatch.delenv("FAKE_RECORDER_VERSION")
     monkeypatch.setenv("FAKE_RECORDER_MODE", "wrong_track")
     assert cli.main(args) == 1

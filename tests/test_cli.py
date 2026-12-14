@@ -16,7 +16,7 @@ def test_version(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out == "mika 0.2.0\n"
+    assert capsys.readouterr().out == "mika 0.3.0\n"
 
 
 def test_no_arguments_prints_the_same_help_as_help_flag(capsys):
@@ -690,7 +690,7 @@ def test_doctor_checks_transcription_and_recording(
     )
     assert f"OK   VAD model file present: {vad}" in output
     assert "OK   macOS 14.2 or later for recording (15.1)" in output
-    assert f"OK   Recording helper: {fake_recorder_helper} (mika-recorder 0.2.0)" in output
+    assert f"OK   Recording helper: {fake_recorder_helper} (mika-recorder 0.3.0)" in output
     assert "OK   Microphone permission: authorized" in output
     assert "OK   System audio permission: checked when recording starts" in output
 
@@ -727,7 +727,7 @@ def test_doctor_warns_about_a_helper_of_another_version(
     output = capsys.readouterr().out
     assert (
         f"WARN Recording helper {fake_recorder_helper} reports 'mika-recorder 0.0.9', but this "
-        "Mika expects 'mika-recorder 0.2.0'; rebuild it with: swift build -c release "
+        "Mika expects 'mika-recorder 0.3.0'; rebuild it with: swift build -c release "
         "--package-path recorder"
     ) in output
     assert "OK   Recording helper:" not in output

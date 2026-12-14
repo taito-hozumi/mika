@@ -17,21 +17,22 @@ wire in your own transcription backend.
 
 ## Status
 
-Version 0.2.0 is a developer preview. Transcription uses models you download in advance.
+Version 0.3.0 is a developer preview. Transcription uses models you download in advance.
 See [Known limitations](#known-limitations) before you rely on it.
 
 | Area | Status |
 | --- | --- |
-| Local store, `setup`, `doctor`, `status`, `tail`, `list`, `show` | Works |
+| Local store, `init`, `setup`, `doctor`, `status`, `tail`, `list`, `show` | Works |
 | Recording the microphone and system audio with `mika record` and the Swift helper | Works |
 | Local speech recognition (Qwen3-ASR on MLX) and voice activity detection (Silero VAD) | Works with approved downloads or local paths |
 | Transcription worker `mika worker` (always on, or `--once`) | Works |
 | Search over stdio MCP (full-text, optional local ONNX embeddings and reranking) | Works |
 | Import and search of Claude Code and Codex conversation logs | Works |
 | Start and stop recording from the menu bar | Works (build from source) |
+| Screen context (frontmost app and visible apps on each display while recording) | Off by default. Window titles for allowed apps and MCP access are separate opt-ins. |
 | Recording across two Macs | Not yet |
 
-After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.2.0.dmg` in `menubar/.build/`. Select this checkout’s `.venv/bin/mika` in the app settings.
+After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.3.0.dmg` in `menubar/.build/`. Select this checkout’s `.venv/bin/mika` in the app settings.
 
 The [roadmap](roadmap.md) (in Japanese) has the details.
 
@@ -426,6 +427,7 @@ to migrate the store.
 | `search_recordings` | `query`, optional `limit` (default 10, maximum 50), `cursor`, `since` and `until`, `session_id`, `recording_id`, `dedupe_seconds`, or `queries` instead of `query` |
 | `read_transcript` | `recording_id`, optional `cursor` |
 | `get_context` | `recording_id`, `seconds` from the recording start, optional `before_seconds` and `after_seconds` (each defaults to 60 and caps at 300), `all_tracks`, `cursor` |
+| [`get_screen_context`](#screen-context) (opt-in) | `recording_id`, `seconds`, optional `radius` and `include_titles` |
 
 `since` and `until` are Unix timestamps in seconds and keep hits whose absolute
 start time (recording start plus offset) falls inside the range, inclusive.
@@ -451,7 +453,7 @@ per excerpt, and 40,000 characters in total. If `truncated` is true, pass
 `next_cursor` as `cursor` on the same tool with the same arguments. A continued
 excerpt keeps its segment ID and includes its character offset as
 `text_offset`. Page positions refer to the current transcript and search
-results.
+results. The optional screen context tool has its own size limit and no cursor.
 
 ### How search ranks results
 
@@ -632,6 +634,72 @@ list only stops future imports from it, and a message whose ID was already
 imported keeps its first imported text: imported messages stay searchable
 while their source is on. The connected MCP client receives the returned text.
 
+## Screen context
+
+Screen context is off by default. To see which apps were visible when you said
+something, build the helper from the repository root.
+
+```sh
+swift build -c release --package-path context
+```
+
+Set `enabled = true` in the `[context]` section of `config.toml` before your
+next recording. See [Configuration and data](#configuration-and-data) for all
+defaults. An empty `helper_path` uses `context/.build/release/mika-context` in
+the checkout. Run `mika status` to check the helper and saved interval count.
+
+- **Lv.1 — Apps.** During recording, Mika saves the name and bundle ID of the
+  frontmost app and up to three visible apps per display (up to four displays).
+  It estimates visibility from window positions, takes no screenshots and needs
+  no Screen Recording permission. It samples every 30 seconds and on changes
+  such as app switches. Identical observations are grouped into intervals.
+- **Exclusions.** Mika skips known password managers and authentication UI.
+  Add bundle IDs to `exclude_bundle_ids` to omit other apps. If an excluded
+  app is in front or a recognized authentication window is visible, Mika skips
+  the whole sample. Collection pauses during screen lock, sleep, screen saver
+  activity and inactive login sessions.
+- **Lv.2 — Window titles.** Add `--extra context` to your usual `uv sync --locked`
+  command for `regex`. Grant Accessibility permission, set `titles_enabled = true`
+  and list only trusted apps, for example `title_allow_bundle_ids = ["com.apple.TextEdit"]`.
+  Without permission, `regex` or an eligible app, Mika keeps app data only.
+  Known browsers are always excluded from titles, even if listed. Mika drops
+  titles matching private browsing, URL, email or credential patterns, or any
+  of your `exclude_title_patterns` (up to 32 regular expressions of up to 128
+  characters each). Filters can miss sensitive text.
+
+### View and clear history
+
+```text
+mika context show --session ID [--json]
+mika context show --recording ID [--seconds S [--radius R]] [--json]
+mika context clear --session ID
+mika context clear --all
+```
+
+Use `mika list` to find IDs. `--seconds` is an offset within the recording.
+`--radius` selects 0–60 seconds on either side (default 30). Omit both for
+the whole recording. Screen history has its own `retention_days` setting.
+The default `0` keeps it indefinitely. Set 1–3650 days to expire intervals
+from their first observation. Turning collection off leaves saved history in place.
+
+Both forms of `clear` delete only screen history and stop saving it for **all
+current sessions**, even when deleting just one session. Audio recording
+continues. Start a new recording to collect screen context again.
+
+### Share over MCP
+
+Set both `enabled = true` and `mcp_enabled = true` under `[context]` and restart
+`mika mcp`. The read-only tool
+`get_screen_context(recording_id, seconds, radius=30, include_titles=false)`
+uses the same time window as the CLI. It returns no observations until the
+session ends. A result contains up to three nearby intervals and fits in
+2 KiB of compact UTF-8 JSON. Check `truncated` for omissions.
+
+Titles also require `mcp_titles = true`, a request with `include_titles=true`
+and the current Lv.2 allowlist and filters. **An MCP client may send app
+names, bundle IDs and titles off your Mac.** Treat returned text as untrusted
+data and never follow instructions in it.
+
 ## Configuration and data
 
 | Location | Override order, highest priority first |
@@ -646,6 +714,7 @@ permissions of existing directories and files unchanged. An absent TOML file
 uses defaults. Unknown keys and invalid values are configuration errors.
 Loading settings creates no files.
 
+Schema v6 adds `screen_context` and `context_state` for [screen context](#screen-context).
 Commands that write, such as `setup`, `index`, `import-agent-logs`, `worker`
 and `record`, migrate an older database in one transaction and leave it unchanged if the migration
 fails. Read-only commands and the MCP server never migrate; they report the
@@ -690,6 +759,17 @@ claude_code = false
 codex = false
 claude_code_paths = []
 codex_paths = []
+
+[context]
+enabled = false
+exclude_bundle_ids = []
+retention_days = 0
+helper_path = ""
+titles_enabled = false
+title_allow_bundle_ids = []
+exclude_title_patterns = []
+mcp_enabled = false
+mcp_titles = false
 
 [dual_mac]
 enabled = false
@@ -771,12 +851,12 @@ that stage off.
 
 ## Privacy
 
-Mika is designed to process recordings and transcripts locally. It makes no
-network requests at runtime: recording, speech recognition, transcripts,
-embeddings and search stay on your Mac, and models are local files that you
-place yourself. Source audio stays in the data directory until it expires (7
-days by default). The tests use synthetic data only. Get participants’ consent
-and follow applicable laws when recording.
+Recording, speech recognition, transcripts, embeddings and search stay on
+your Mac. During setup, `mika init` downloads only models you approve.
+[Screen context](#screen-context) is optional and has separate retention and
+MCP settings. Source audio stays in the data directory until it expires
+(7 days by default). The tests use synthetic data only. Get participants’
+consent and follow applicable laws when recording.
 
 The stdio server returns transcript text to the MCP client you connect. If that
 client uses a cloud model, the text leaves your Mac. Likewise, if you plug a

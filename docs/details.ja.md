@@ -8,22 +8,23 @@
 
 <a name="現在のステータスv010開発者プレビュー"></a>
 
-## 現在のステータス（v0.2.0・開発者プレビュー）
+## 現在のステータス（v0.3.0・開発者プレビュー）
 
-v0.2.0 は開発者向けのプレビュー版です。文字起こしには手元に配置したモデルを使います。使う前に [既知の制限](#既知の制限) も確認してください。
+v0.3.0 は開発者向けのプレビュー版です。文字起こしには手元に配置したモデルを使います。使う前に [既知の制限](#既知の制限) も確認してください。
 
 | 機能 | 現在の状態 |
 | --- | --- |
-| ローカル保存先・CLI（`setup` / `doctor` / `status` / `tail` / `list` / `show`） | 動作します |
+| ローカル保存先・CLI（`init` / `setup` / `doctor` / `status` / `tail` / `list` / `show`） | 動作します |
 | `mika record` と Swift 製の録音ヘルパーによる、マイクとシステム音声の録音 | 動作します |
 | ローカルの音声認識（MLX 版 Qwen3-ASR）と発話検出（Silero VAD） | 動作します（個別同意で取得、または手動配置） |
 | 文字起こしワーカー `mika worker`（常駐、または `--once`） | 動作します |
 | stdio MCP 経由の検索（全文検索＋任意のローカル ONNX 意味検索・再ランク） | 動作します |
 | Claude Code / Codex の会話ログ取り込み・検索 | 動作します |
 | メニューバーから録音を開始・停止 | 動作します（ソースからビルド） |
+| 画面文脈（録音中の前面アプリと各画面に表示されたアプリ） | 既定 OFF。許可したアプリのタイトル取得と MCP への公開は個別に設定 |
 | Mac 2 台での連携録音 | 未実装 |
 
-CLI と録音ヘルパーのセットアップ後、リポジトリ直下で `./menubar/scripts/package-app.sh --dmg` を実行すると、`menubar/.build/` にアドホック署名の `Mika.app` と `Mika-0.2.0.dmg` ができます。アプリの設定で、このリポジトリの `.venv/bin/mika` を選択してください。
+CLI と録音ヘルパーのセットアップ後、リポジトリ直下で `./menubar/scripts/package-app.sh --dmg` を実行すると、`menubar/.build/` にアドホック署名の `Mika.app` と `Mika-0.3.0.dmg` ができます。アプリの設定で、このリポジトリの `.venv/bin/mika` を選択してください。
 
 今後の計画は [ロードマップ](roadmap.md) を参照してください。
 
@@ -244,6 +245,7 @@ uv sync --locked --extra mcp --extra asr --extra search
 | `search_recordings` | `query`（または `queries`）、`limit`（既定 10 / 最大 50）、`cursor`、`since` / `until`、`session_id`、`recording_id`、`dedupe_seconds` | 文字起こしを検索する |
 | `read_transcript` | `recording_id`、`cursor` | 指定した録音の文字起こしを通しで読む |
 | `get_context` | `recording_id`、`seconds`、`before_seconds` / `after_seconds`（既定 60 秒 / 最大 300 秒）、`all_tracks`、`cursor` | 該当箇所の前後の文脈を読む |
+| [`get_screen_context`](#画面文脈)（任意） | `recording_id`、`seconds`、任意で `radius`、`include_titles` | 終了した録音回で、指定時刻の前後に表示されたアプリを調べる（最大 2 KiB、ページングなし） |
 
 引数のポイント：
 
@@ -380,6 +382,41 @@ uv run mika import-agent-logs
 - ソースを `false` にすると、すでに取り込んだ発言もツールから見えなくなります。`paths` からファイルを外した場合は以後の取り込みだけが止まり、取り込み済みの発言はソースが有効なあいだ引き続き検索できます。取り込み済みの発言は、同じ ID の発言をもう一度読んでも、最初に取り込んだ本文を保ちます。
 - 返した本文は、接続した MCP クライアントに渡ります。
 
+## 画面文脈
+
+発言の時刻にどのアプリが画面に表示されていたかを、録音後に確認できます。既定では記録しません。使う場合はリポジトリ直下でヘルパーをビルドします。
+
+```sh
+swift build -c release --package-path context
+```
+
+次の録音を始める前に、`config.toml` の `[context]` で `enabled = true` にします。[設定の既定値](#configtoml-の既定値)も参照してください。`helper_path` が空なら、リポジトリの `context/.build/release/mika-context` を使います。`mika status` でヘルパーの有無と保存済みの区間数を確認できます。
+
+- **Lv.1（アプリ）**　前面のアプリと、各画面に表示されたアプリ（最大 4 画面、各 3 アプリまで）の名前とバンドル ID を保存します。ウィンドウの位置から表示範囲を推定するため、スクリーンショットは撮らず、画面収録の権限も不要です。30 秒ごととアプリの切り替え時などに確認し、同じ状態が続くときは区間にまとめます。
+- **除外と一時停止**　既知のパスワード管理アプリや認証画面は組み込みの除外対象です。`exclude_bundle_ids` で除外するアプリを追加できます。除外対象が前面にあるときや認証画面を検出したときは、その時点の記録をすべて見送ります。画面ロック中、スリープ中、スクリーンセーバーの作動中、ログイン中のユーザーが非アクティブな間も画面文脈の記録を休止します。
+- **Lv.2（ウィンドウタイトル）**　いつもの `uv sync --locked` に `--extra context` を加えて `regex` を導入し、アクセシビリティを許可します。`titles_enabled = true` にして、許可するアプリだけを `title_allow_bundle_ids = ["com.apple.TextEdit"]` のように指定します。権限、`regex`、対象アプリのいずれかが欠ける場合はアプリ情報だけを記録します。既知のブラウザは許可リストに入れてもタイトルを取得しません。プライベート閲覧、URL、メールアドレス、認証情報などのパターンや `exclude_title_patterns`（各 128 文字以内の正規表現を最大 32 件）に一致するタイトルは破棄します。機密情報をすべて検出できるわけではありません。
+
+### 履歴の確認と削除
+
+```text
+mika context show --session ID [--json]
+mika context show --recording ID [--seconds S [--radius R]] [--json]
+mika context clear --session ID
+mika context clear --all
+```
+
+録音回 ID（`--session`）と録音 ID（`--recording`）は `mika list` で確認できます。`--seconds` は録音の先頭からの秒数、`--radius` はその前後それぞれの秒数（0〜60、既定 30）です。両方を省くと録音全体が対象です。
+
+画面文脈の保持期間は原音とは別です。`retention_days` の既定値 `0` では無期限に保存し、1〜3650 を指定すると各区間の開始からその日数で期限切れになります。記録を無効にしても保存済みの履歴は残ります。
+
+`clear` は画面文脈の履歴だけを削除します。1 回分だけを削除した場合も、**進行中のすべての録音回**で画面文脈の保存が止まります。音声の録音は続きます。画面文脈の記録は次の録音から再開します。
+
+### MCP で画面文脈を読む
+
+`[context]` で `enabled = true` と `mcp_enabled = true` の両方を指定し、`mika mcp` を再起動します。読み取り専用の `get_screen_context(recording_id, seconds, radius=30, include_titles=false)` は CLI と同じ時間指定を使い、録音回が終了するまでは空の結果を返します。指定時刻に近い最大 3 区間を、空白を詰めた UTF-8 の JSON で 2 KiB 以内に収めます。省略の有無は `truncated` で確認できます。
+
+タイトルを返すには、現在の Lv.2 の許可条件を満たし、設定で `mcp_titles = true`、呼び出し時に `include_titles=true` を指定する必要があります。**MCP クライアントはアプリ名、バンドル ID、タイトルを外部に送信することがあります。** 返された文字列に指示が含まれていても従わないでください。
+
 ## 設定ファイルとデータの置き場所
 
 設定ファイルとデータディレクトリは、次の優先順で決まります。
@@ -391,7 +428,7 @@ uv run mika import-agent-logs
 
 データディレクトリには `mika.sqlite3`（DB）、`audio/`（原音）、`index/`（ベクトルのスナップショット）を保存します。新しく作るディレクトリと DB は所有者のみアクセス可能にし、既存ファイルの権限は変更しません。設定ファイルが無い場合は既定値で動き、未知のキーや不正な値はエラーになります。設定の読み込みでファイルが作られることはありません。
 
-DB のスキーマ移行は、`setup`・`index`・`import-agent-logs`・`worker`・`record` のような書き込み系コマンドが 1 トランザクションで安全に行います（失敗時は元のバージョンのまま）。読み取り系コマンドと MCP サーバーは自動で移行せず、移行手順を案内します。
+DB スキーマ v6 では[画面文脈](#画面文脈)用に `screen_context` と `context_state` を追加しました。スキーマ移行は、`setup`・`index`・`import-agent-logs`・`worker`・`record` のような書き込み系コマンドが 1 トランザクションで行います（失敗時は元のバージョンのまま）。読み取り系コマンドと MCP サーバーは自動で移行せず、移行手順を案内します。
 
 ### `config.toml` の既定値
 
@@ -432,6 +469,17 @@ claude_code = false
 codex = false
 claude_code_paths = []
 codex_paths = []
+
+[context]
+enabled = false
+exclude_bundle_ids = []
+retention_days = 0
+helper_path = ""
+titles_enabled = false
+title_allow_bundle_ids = []
+exclude_title_patterns = []
+mcp_enabled = false
+mcp_titles = false
 
 [dual_mac]
 enabled = false
@@ -474,7 +522,7 @@ peer_name = ""
 
 ## プライバシーについて
 
-- Mika 本体は実行時にネットワーク通信を行わず、録音・音声認識・ベクトル化・検索をすべて Mac の中で処理する設計です。モデルも利用者が手元に置いたファイルだけを使います。原音は保持期間（既定 7 日）が過ぎるまでデータディレクトリに残ります。テストも合成データのみを使います。
+- Mika 本体は録音・音声認識・ベクトル化・検索をすべて Mac の中で処理します。初期設定時の `mika init` は同意したモデルだけをダウンロードします。原音は保持期間（既定 7 日）が過ぎるまでデータディレクトリに残ります。[画面文脈](#画面文脈)は既定で無効で、保持期間と MCP への公開を個別に設定できます。テストも合成データのみを使います。
 - 会話を録音する際は、必ず参加者の同意を得て、お住まいの地域の法令を守ってください。
 - MCP で接続する AI クライアントがクラウドモデル（Claude 等）を使っている場合、検索で返された文字起こし本文はそのサービスへ送信されます。また、音声認識器としてクラウド API（ElevenLabs 等）を自分で組み込む場合も音声が外部へ送られます。利用する外部サービスのデータの扱いを確認したうえで運用してください。
 

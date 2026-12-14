@@ -42,27 +42,28 @@ In `mika init`, choose `speech` and approve the helper build if needed. Enter ab
 
 ## Status
 
-v0.2.0 · Developer preview · [Roadmap](docs/roadmap.md) (Japanese)
+v0.3.0 · Developer preview · [Roadmap](docs/roadmap.md) (Japanese)
 
 | Area | Status |
 | --- | --- |
-| Local store, `setup`, `doctor`, `status`, `tail`, `list`, `show` | Works |
+| Local store, `init`, `setup`, `doctor`, `status`, `tail`, `list`, `show` | Works |
 | Recording the microphone and system audio with `mika record` and the Swift helper | Works |
 | Local speech recognition (Qwen3-ASR on MLX) and voice activity detection (Silero VAD) | Works with approved downloads or local paths |
 | Transcription worker `mika worker` (always on, or `--once`) | Works |
 | Search over stdio MCP (full-text, optional local ONNX embeddings and reranking) | Works |
 | Import and search of Claude Code and Codex conversation logs | Works |
 | Start and stop recording from the menu bar | Works (build from source) |
+| Screen context (frontmost app and visible apps on each display while recording) | Off by default. Window titles for allowed apps and MCP access are separate opt-ins. |
 | Recording across two Macs | Not yet |
 
-After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.2.0.dmg` in `menubar/.build/`. Use `mika init --write-cli` to suggest this environment to the app. In Settings, select the CLI, review storage paths and save to check status. Suggestions never replace saved settings automatically.
+After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.3.0.dmg` in `menubar/.build/`. Use `mika init --write-cli` to suggest this environment to the app. In Settings, select the CLI, review storage paths and save to check status. Suggestions never replace saved settings automatically.
 
 ## Full guide
 
 - <a name="requirements"></a>[Requirements](docs/details.md#requirements) · <a name="record-and-transcribe"></a>[Record and transcribe](docs/details.md#record-and-transcribe) · <a name="speech-recognition-models"></a>[Models](docs/details.md#speech-recognition-models) · <a name="record"></a>[Recording](docs/details.md#record) · <a name="permissions"></a>[Permissions](docs/details.md#permissions) · <a name="try-the-first-milestone"></a>[First test](docs/details.md#try-the-first-milestone)
 - <a name="interrupted-recordings"></a>[Interrupted recordings](docs/details.md#interrupted-recordings) · <a name="transcription-worker"></a>[Worker](docs/details.md#transcription-worker) · <a name="configuration-and-data"></a>[Configuration and data](docs/details.md#configuration-and-data)
 - <a name="search-transcripts-over-mcp"></a>[MCP](docs/details.md#search-transcripts-over-mcp) · <a name="how-search-ranks-results"></a>[Ranking](docs/details.md#how-search-ranks-results) · <a name="local-search-models"></a>[Search models](docs/details.md#local-search-models) · <a name="import-and-search-local-ai-conversations"></a>[AI logs](docs/details.md#import-and-search-local-ai-conversations)
-- <a name="known-limitations"></a>[Known limitations](docs/details.md#known-limitations) · <a name="privacy"></a>[Privacy](docs/details.md#privacy) · <a name="development"></a>[Development](docs/details.md#development)
+- <a name="screen-context"></a>[Screen context](docs/details.md#screen-context) · <a name="known-limitations"></a>[Known limitations](docs/details.md#known-limitations) · <a name="privacy"></a>[Privacy](docs/details.md#privacy) · <a name="development"></a>[Development](docs/details.md#development)
 - <a name="technical-details"></a>[Technical details](docs/details.md#technical-details) · <a name="model-inputs-and-outputs"></a>[Model I/O](docs/details.md#model-inputs-and-outputs) · <a name="indexing"></a>[Indexing](docs/details.md#indexing) · <a name="vector-snapshot"></a>[Vector snapshot](docs/details.md#vector-snapshot)
 
 ## License

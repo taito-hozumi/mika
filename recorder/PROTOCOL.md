@@ -10,7 +10,7 @@ Target: Apple Silicon, macOS 14.2 or later (`platforms: [.macOS("14.2")]`).
 
 ## Commands
 
-- `mika-recorder --version` writes one line, `mika-recorder 0.2.0`, to stdout and exits with code 0.
+- `mika-recorder --version` writes one line, `mika-recorder 0.3.0`, to stdout and exits with code 0.
 - `mika-recorder check --source mic|system|both` writes one JSON line to stdout and exits with code 0.
 
   ```json
@@ -255,7 +255,7 @@ without allocating or locking. For example, 96 kHz with 18 channels keeps about
 
 Stdout uses JSON Lines, with one event per line and an immediate flush.
 
-- `{"event":"ready","version":"0.2.0","tracks":["mic","system"],"synthetic":false}`
+- `{"event":"ready","version":"0.3.0","tracks":["mic","system"],"synthetic":false}`
   Appears once after capture starts.
 - `{"event":"segment","track":"mic","path":"mic-1765180800123-000001.wav","started_at":1765180800.123,"frames":960000,"sample_rate":16000}`
   Appears each time a file is finalized. `path` is the filename relative to

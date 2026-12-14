@@ -1,7 +1,7 @@
 # ロードマップと設計メモ
 
 Mika の最初のマイルストーン（録音から検索までが一通りつながる最初の版）で目指す姿、進み具合、設計上の取り決めをまとめます。
-現在の v0.2.0 はその途中で、CLI からの録音、ローカルの文字起こし、検索まではつながっています。メニューバーからも録音を開始・停止できます。使い方は [README](../README.ja.md) を参照してください。
+現在の v0.3.0 では、CLI やメニューバーから録音を開始・停止し、Mac 内で文字起こしと検索ができます。`mika init` で初期設定を進められ、必要に応じて録音中の[画面文脈](details.ja.md#画面文脈)も残せます。使い方は [README](../README.ja.md) を参照してください。
 
 ## 最初のマイルストーンで目指す姿
 
@@ -29,19 +29,24 @@ ASR は常駐、VAD による無音スキップは ON、原音保持は 7 日が
 | — | 録音 CLI `mika record` と Swift の録音ヘルパー `recorder/`（マイク、Core Audio Process Tap によるシステム音声） | 002 の録音契約 | 実装済み（v0.1.0）。ヘルパーの契約は `recorder/PROTOCOL.md`。中断された録音回の回復（後述） |
 | — | 文字起こしワーカー `mika worker`（常駐、`--once`、`--retry-failed`）、`mika doctor` の録音・ASR・VAD の診断 | 002、003 | 実装済み（v0.1.0） |
 | 006 | Swift メニューバーアプリ | `mika record --managed`、`mika status --json --devices` | v0.2.0 で録音の開始・停止、マイク選択、状態表示、ローカルのアプリ・DMG 作成を実装 |
+| — | 初期設定 `mika init` と Python 配布名 | 001、003 | v0.3.0 で対話式・非対話式の設定と個別同意によるモデル取得を実装。配布名は `mika-voice-memory`、CLI 名と import 名は `mika` |
+| — | マイク選択の共通化 | Swift 録音ヘルパー | v0.3.0 で自動選択と UID 指定時の判定を Swift パッケージ `MikaMicPolicy` に分離 |
+| — | 画面文脈 `mika-context` | `mika record`、DB v6 | v0.3.0 で前面アプリと画面ごとの表示アプリの記録、`mika context show`・`clear` を実装。記録、許可アプリのタイトル取得、MCP への公開はいずれも既定 OFF |
 | 006 以降 | 2 台連携 | 002 の録音契約 | 未着手 |
 
 ## 依存の扱い
 
 | extra | 内容 | 状態 |
 | --- | --- | --- |
-| （なし） | 標準ライブラリだけ。開発用に `pytest`、`ruff` | 導入済み |
+| （なし） | 実行時は標準ライブラリだけ。開発用に `pytest`、`regex`、`ruff` | 導入済み |
+| `setup` | `tomlkit>=0.13` | `mika init` で既存の TOML を編集するときに `--extra setup` を指定 |
+| `context` | `regex>=2024.11.6` | 画面文脈の Lv.2（タイトル）に `--extra context` を指定。Lv.1（アプリ名とバンドル ID）には不要 |
 | `mcp` | Python MCP SDK（`mcp>=2.3,<3`。torch・transformers を引かない） | 導入済み。stdio 往復テストは本物の SDK を使う |
 | `asr` | `mlx-qwen3-asr==0.4.4`、`numpy`、`onnxruntime`。Qwen3-ASR-1.7B-8bit（MLX）と Silero VAD v6.3 の ONNX を動かす | 導入済み。torch・transformers を引かない（`huggingface-hub` は `mlx-qwen3-asr` の依存で入るが、Mika はローカルのディレクトリだけを渡し、オフラインモードで読み込む） |
 | `search` | `numpy`、`onnxruntime`、`tokenizers`。ruri-v3-30m の埋め込みと japanese-reranker-xsmall-v2 の再ランクを ONNX で動かす | 導入済み。torch・transformers・`sentence-transformers` は引かない（`huggingface-hub` は `tokenizers` の依存で入るが、Mika からは呼ばない） |
 
 ASR、VAD、埋め込み、再ランクは差し替え可能なインターフェースの後ろに置き、実装は使う時に遅延 import する。
-テストは実モデルに依存しない。`uv.lock` にある extra は `mcp`、`asr`、`search` で、macOS arm64 の CPython 3.11〜3.14 で解決している。
+通常のテストは実モデルに依存しない。`uv.lock` は上記 5 種類の extra を含み、macOS arm64 の CPython 3.11〜3.14 で解決している。
 
 `asr` の選定理由は次のとおり。
 
@@ -52,7 +57,7 @@ ASR、VAD、埋め込み、再ランクは差し替え可能なインターフ�
   torch・transformers を引かない。
 - Silero VAD は `silero-vad` パッケージが torch を引くため使わず、v6.3 の `silero_vad.onnx` を `onnxruntime` で直接実行する。
 
-モデルは自動でダウンロードしない。利用者が取得元とライセンスを確かめてあらかじめ手元に置き、`asr.model_path`・`vad.model_path` に
+モデルは `mika init` で取得元とライセンスを確認して個別に取得を許可するか、手元に置いて `asr.model_path`・`vad.model_path` に
 ローカルのパスを書く。リモートのモデル ID は拒否し、読み込み時は Hugging Face のオフラインモードを強制する。
 `mlx-qwen3-asr` はディレクトリ直下の `*.safetensors` をすべて読むため、`model.safetensors` か index に列挙された
 分割ファイル以外の重みファイルがあればエラーにする。25 ms 未満の音声は特徴量を計算できないため、推論せずに空の結果とする。
@@ -60,7 +65,7 @@ ASR、VAD、埋め込み、再ランクは差し替え可能なインターフ�
 
 ## DB の版
 
-現在の DB は `SCHEMA_VERSION = 5`。版ごとの追加は次のとおり。
+現在の DB は `SCHEMA_VERSION = 6`。版ごとの追加は次のとおり。
 
 | 版 | 追加したもの |
 | --- | --- |
@@ -69,6 +74,7 @@ ASR、VAD、埋め込み、再ランクは差し替え可能なインターフ�
 | v3 | AI 会話ログ `agent_messages` と trigram の FTS5（005） |
 | v4 | 埋め込みを FP16 の BLOB に変換、日本語 2-gram と英数字の単語による BM25 索引、区間の `recording_id` と絶対開始時刻、検索用の索引 |
 | v5 | `index_state`（`store_id`、`embedding_generation`、`generation_token`）と世代を進めるトリガー。読み取り側は SQLite のスキーマの版も照合する。v4 からの移行では区間のメタデータを再計算し、BM25 と全文検索の索引を再構築する |
+| v6 | 録音回ごとの画面文脈の区間 `screen_context`、期限切れの判定に使う `first_seen` の索引、履歴の削除後に進行中の録音回からの書き込みを止める `context_state.epoch` |
 
 テーブルや列を足す変更は版を上げ、書き込みの入口
 （`open_db(read_only=False)`）で旧版を一つのトランザクションで移行する。移行に失敗したら旧版のまま残す。
@@ -109,7 +115,7 @@ ASR、VAD、埋め込み、再ランクは差し替え可能なインターフ�
 
 ## 録音側と Python 側の契約
 
-次のローカル受け口は 002 で実装済みで、合成 WAV で確認している。v0.2.0 の `mika record` は、Swift の録音ヘルパー
+次のローカル受け口は 002 で実装済みで、合成 WAV で確認している。v0.3.0 の `mika record` は、Swift の録音ヘルパー
 `mika-recorder` を子プロセスとして起動し、ヘルパーが JSON Lines で知らせる確定済みの WAV を、この受け口と同じ
 Python の関数（`mika.ingest` の `start`・`add`・`end`）で登録する。ヘルパーとの取り決め（コマンド、ファイル名、イベント、
 停止の手順）は [`recorder/PROTOCOL.md`](../recorder/PROTOCOL.md) にある。ヘルパーは `audio/<session-id>/` に WAV を書くだけで、
@@ -214,9 +220,6 @@ SQLite には触れない。006 のメニューバーも同じ分担で、Swift 
 
 ## 配布前に決めること
 
-- PyPI の `mika` は別のプロジェクトが使っている。配布名を決めて `pyproject.toml` の `name` を変える。
-  CLI 名と import 名の `mika` は残せる。
-- 配布名を決めたら、README の導入手順（今はチェックアウトからの `uv sync` または `pip install '.[mcp,asr,search]'`）も合わせて直す。
-- 録音ヘルパーの配り方を決める。wheel は Python のモジュールだけで、sdist には `recorder/` のソースが入るが、
-  ビルド済みの `mika-recorder` はどちらにも入らない。今はチェックアウトで `swift build` してもらう。
+- Swift ヘルパーの配り方を決める。wheel は Python のモジュールだけで、sdist には `recorder/`、`mic-policy/`、`menubar/`、`context/` のソースが入る。
+  ビルド済みの `mika-recorder` と `mika-context` はどちらにも入らない。今はチェックアウトで `swift build` してもらう。
   ビルド済みのバイナリを配るなら、署名と公証、権限がどのアプリに付くかも合わせて決める。

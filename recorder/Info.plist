@@ -9,9 +9,9 @@
     <key>CFBundleName</key>
     <string>Mika Recorder</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleVersion</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>Mika records system audio to WAV files stored on this Mac.</string>
     <key>NSMicrophoneUsageDescription</key>

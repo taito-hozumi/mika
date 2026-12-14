@@ -40,7 +40,7 @@ def options(args):
 def main():
     args = sys.argv[1:]
     if args == ["--version"]:
-        print(f"mika-recorder {os.environ.get('FAKE_RECORDER_VERSION', '0.2.0')}")
+        print(f"mika-recorder {os.environ.get('FAKE_RECORDER_VERSION', '0.3.0')}")
         return 0
     if args[:1] == ["check"]:
         default = {
@@ -111,7 +111,7 @@ def main():
         # Capture starts only after the parent has closed stdin: a stop that came first.
         while os.read(sys.stdin.fileno(), 1):
             pass
-    version = os.environ.get("FAKE_RECORDER_VERSION", "0.2.0")
+    version = os.environ.get("FAKE_RECORDER_VERSION", "0.3.0")
     emit({"event": "ready", "version": version, "tracks": tracks, "synthetic": False})
     for _ in range(int(os.environ.get("FAKE_RECORDER_SEGMENTS", "1"))):
         for track in tracks:
