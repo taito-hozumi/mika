@@ -62,6 +62,11 @@ def test_sdist_includes_swift_package_sources():
         assert f"/{package}/Package.swift" in files
         assert any(path.startswith(f"/{package}/Sources/") for path in files)
         assert any(path.startswith(f"/{package}/Tests/") for path in files)
+    assert {
+        "/context/Sources/MikaContextCore/Titles.swift",
+        "/context/Sources/MikaContext/Accessibility.swift",
+        "/context/Tests/MikaContextCoreTests/TitleTests.swift",
+    } <= files
     assert files <= include
     assert not any("/.build" in item for item in include)
     assert {"/recorder/PROTOCOL.md", "/recorder/README.md", "/recorder/scripts/smoke.py"} <= files
@@ -104,6 +109,7 @@ def test_lock_keeps_heavy_ml_frameworks_out():
     assert project.get("dependencies", []) == []
     extras = project["optional-dependencies"]
     assert [d["name"] for d in extras["setup"]] == ["tomlkit"]
+    assert [d["name"] for d in extras["context"]] == ["regex"]
     asr = {dependency["name"] for dependency in extras["asr"]}
     assert asr == {"mlx-qwen3-asr", "numpy", "onnxruntime"}
     assert not forbidden & _closure(packages, sorted(asr))

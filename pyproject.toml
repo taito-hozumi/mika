@@ -27,6 +27,7 @@ mika = "mika.cli:main"
 
 [project.optional-dependencies]
 setup = ["tomlkit>=0.13"]
+context = ["regex>=2024.11.6"]
 mcp = [
     "mcp>=2.3,<3",
 ]
@@ -45,7 +46,7 @@ search = [
 ]
 
 [dependency-groups]
-dev = ["pytest", "ruff"]
+dev = ["pytest", "regex>=2024.11.6", "ruff"]
 
 [tool.uv]
 # The build backend is resolved outside uv.lock. Pin it so every checkout builds the same way.
@@ -91,6 +92,9 @@ include = [
     "/README.ja.md",
     "/README.md",
     "/context/Package.swift",
+    "/context/Tests/MikaContextCoreTests/TitleTests.swift",
+    "/context/Sources/MikaContext/Accessibility.swift",
+    "/context/Sources/MikaContextCore/Titles.swift",
     "/context/Sources/MikaContextCore/Context.swift",
     "/context/Sources/MikaContext/main.swift",
     "/context/Tests/MikaContextCoreTests/ContextTests.swift",

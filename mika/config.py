@@ -85,6 +85,9 @@ class Context:
     exclude_bundle_ids: tuple[str, ...] = ()
     retention_days: int = 0
     helper_path: str = ""
+    titles_enabled: bool = False
+    title_allow_bundle_ids: tuple[str, ...] = ()
+    exclude_title_patterns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -143,7 +146,22 @@ _ENV_FIELDS = {
 
 def _value(name, value, default):
     expected = type(default)
-    if name == "context.exclude_bundle_ids":
+    if name == "context.exclude_title_patterns":
+        if (
+            not isinstance(value, list)
+            or len(value) > 32
+            or not all(
+                isinstance(item, str) and item.strip() and len(item) <= 128 for item in value
+            )
+        ):
+            raise ConfigError(f"{name}: expected up to 32 patterns of 1 to 128 characters")
+        try:
+            for pattern in value:
+                re.compile(pattern)
+        except (re.error, OverflowError, RecursionError):
+            raise ConfigError(f"{name}: invalid regular expression") from None
+        return tuple(value)
+    if name in ("context.exclude_bundle_ids", "context.title_allow_bundle_ids"):
         if (
             not isinstance(value, list)
             or len(value) > 32
@@ -340,6 +358,9 @@ def parse_config(raw: dict, env: Mapping[str, str]) -> Config:
 
 _DEFAULT_COMMENTS = {
     "context.enabled": "During recording, save front and visible app names and IDs locally.",
+    "context.titles_enabled": "Window titles need the context extra and Accessibility permission.",
+    "context.title_allow_bundle_ids": "Empty list or known browsers keep names only.",
+    "context.exclude_title_patterns": "Discard matching titles. Use up to 32 regular expressions.",
     "context.retention_days": "0 keeps history indefinitely. Delete with mika context clear.",
     "context.helper_path": "Empty uses checkout: swift build -c release --package-path context.",
     "asr.model": "A label shown by 'mika doctor'. It does not choose the model; model_path does.",

@@ -7,6 +7,7 @@ import os
 import queue
 import re
 import secrets
+import select
 import sqlite3
 import subprocess
 import threading
@@ -16,7 +17,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mika import db
-from mika.config import Config
+from mika.config import Config, Context
+
+try:
+    import regex  # Extended grapheme clusters and bounded matching of user-supplied patterns.
+except ImportError:
+    regex = None
 
 MAX_LINE = 16 * 1024
 _BUNDLE = re.compile(r"[A-Za-z0-9_.-]{1,255}")
@@ -38,7 +44,106 @@ _PRIVATE = (
     "com.apple.authorizationhost",
     "com.apple.loginwindow",
     "com.apple.screensaver.engine",
+    "com.apple.dock",
+    "com.apple.controlcenter",
+    "com.apple.systemuiserver",
+    "com.apple.notificationcenterui",
+    "com.apple.windowmanager",
+    "io.github.taito-hozumi.mika.menu",
 )
+# Keep in sync with TitlePolicy in MikaContextCore.
+_BROWSERS = (
+    "com.apple.safari",
+    "com.apple.safaritechnologypreview",
+    "com.apple.safariviewservice",
+    "com.apple.webkit",
+    "com.google.chrome",
+    "com.google.chromefortesting",
+    "org.chromium.chromium",
+    "company.thebrowser.dia",
+    "company.thebrowser.browser",
+    "company.thebrowser.arc",
+    "org.mozilla.firefox",
+    "org.mozilla.firefoxdeveloperedition",
+    "org.mozilla.nightly",
+    "org.mozilla.plugincontainer",
+    "org.mozilla.firefoxbeta",
+    "com.microsoft.edgemac",
+    "com.microsoft.edge",
+    "com.brave.browser",
+    "com.operasoftware.opera",
+    "com.operasoftware.operagx",
+    "com.operasoftware.operanext",
+    "com.operasoftware.operadeveloper",
+    "com.vivaldi.vivaldi",
+    "com.kagi.kagimacos",
+    "com.kagi.orion",
+    "com.duckduckgo.macos.browser",
+    "org.torproject.torbrowser",
+    "app.zen-browser.zen",
+)
+_FORBIDDEN = re.compile(
+    r"incognito|private\s*(?:browsing|window|mode|tab)|inprivate|シークレット|プライベート"
+    r"|://|[^\s@]@[^\s@.]+\.[^\s@]|sk-|gh[pousr]_|github_pat_|xox[bpars]-|AIza|AKIA"
+    r"|Bearer\s|-----BEGIN [^-\r\n]*PRIVATE KEY-----"
+    r"|(?:password|passwd|token|secret|api[_-]?key)\s*[:=]",
+    re.IGNORECASE,
+)
+
+
+def _excluded(key: str, excluded) -> bool:
+    return key in excluded or any(key == root or key.startswith(root + ".") for root in _PRIVATE)
+
+
+def title_apps(settings: Context) -> set[str]:
+    if not settings.titles_enabled:
+        return set()
+    return {
+        key
+        for key in map(str.lower, settings.title_allow_bundle_ids)
+        if not _excluded(key, settings.exclude_bundle_ids)
+        and not any(key == root or key.startswith((root + ".", root + "-")) for root in _BROWSERS)
+    }
+
+
+def _valid_title(app, settings: Context) -> bool:
+    title = app["title"]
+    if (
+        regex is None
+        or app["id"].lower() not in title_apps(settings)
+        or not isinstance(title, str)
+        or not title
+        or any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zp", "Zl") for c in title)
+        or len(title.encode()) > 512
+        or title != " ".join(title.split())
+        or len(regex.findall(r"\X", title)) > 120
+    ):
+        return False
+    name = app["name"].lower()
+    if name in (
+        "securityagent",
+        "coreauthui",
+        "authorizationhost",
+        "loginwindow",
+        "screensaverengine",
+        "screensaver",
+        "mika",
+    ) or any(
+        name == x or name.startswith(x + " ")
+        for x in ("1password", "bitwarden", "keychain access", "passwords")
+    ):
+        return False
+    normalized = " ".join(unicodedata.normalize("NFKC", title).split())
+    try:
+        for text in (title, normalized):
+            if _FORBIDDEN.search(text) or any(
+                regex.search(pattern, text, timeout=0.01)
+                for pattern in settings.exclude_title_patterns
+            ):
+                return False
+    except (regex.error, TimeoutError, OverflowError, RecursionError):
+        return False
+    return True
 
 
 def _unique(pairs):
@@ -48,14 +153,14 @@ def _unique(pairs):
     return result
 
 
-def _app(app, excluded):
-    if not isinstance(app, dict) or app.keys() != {"id", "name"}:
+def _app(app, excluded, settings):
+    if not isinstance(app, dict) or app.keys() not in ({"id", "name"}, {"id", "name", "title"}):
         raise ValueError("invalid app")
     bundle, name = app["id"], app["name"]
     if not isinstance(bundle, str) or not _BUNDLE.fullmatch(bundle):
         raise ValueError("invalid bundle ID")
     key = bundle.lower()
-    if key in excluded or any(key == root or key.startswith(root + ".") for root in _PRIVATE):
+    if _excluded(key, excluded) or key in settings.exclude_bundle_ids:
         raise ValueError("excluded app")
     if (
         not isinstance(name, str)
@@ -64,6 +169,8 @@ def _app(app, excluded):
         or any(unicodedata.category(c) in ("Cc", "Cf", "Zp", "Zl") for c in name)
     ):
         raise ValueError("invalid app name")
+    if "title" in app and not _valid_title(app, settings):
+        raise ValueError("invalid title")
     return key
 
 
@@ -74,7 +181,15 @@ class Sample:
     payload: str
 
 
-def decode_line(line: bytes, run: str, started_at: float, now: float, excluded=()) -> Sample:
+def decode_line(
+    line: bytes,
+    run: str,
+    started_at: float,
+    now: float,
+    excluded=(),
+    *,
+    settings: Context = Context(),
+) -> Sample:
     if len(line) > MAX_LINE or not line.endswith(b"\n") or b"\n" in line[:-1]:
         raise ValueError("invalid framing")
     obj = json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
@@ -96,7 +211,7 @@ def decode_line(line: bytes, run: str, started_at: float, now: float, excluded=(
         or not math.isfinite(at)
     ):
         raise ValueError("invalid timestamp")
-    _app(obj["front"], excluded)
+    _app(obj["front"], excluded, settings)
     screens = obj["screens"]
     if (
         not isinstance(screens, list)
@@ -116,8 +231,10 @@ def decode_line(line: bytes, run: str, started_at: float, now: float, excluded=(
         apps = screen["apps"]
         if not isinstance(apps, list) or len(apps) > 3:
             raise ValueError("invalid app count")
-        if len({_app(app, excluded) for app in apps}) != len(apps):
+        if len({_app(app, excluded, settings) for app in apps}) != len(apps):
             raise ValueError("duplicate app")
+        if sum("title" in app for app in apps) > 2:
+            raise ValueError("too many titles")
     payload = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if len(payload.encode()) > MAX_LINE:
         raise ValueError("oversize payload")
@@ -234,7 +351,14 @@ def expire_context(conn, retention_days: int, now: float | None = None) -> int:
 
 
 def read_context(
-    conn, *, session_id=None, recording_id=None, seconds=None, radius=None, retention_days=0
+    conn,
+    *,
+    session_id=None,
+    recording_id=None,
+    seconds=None,
+    radius=None,
+    retention_days=0,
+    settings: Context = Context(),
 ):
     if (session_id is None) == (recording_id is None):
         raise ValueError("select a session or recording")
@@ -267,10 +391,15 @@ def read_context(
              AND last_seen>=? ORDER BY first_seen""",
         (session_id, cutoff, low - 300, high, low),
     )
-    return [
-        dict(session_id=session_id, first_seen=first, last_seen=last, **json.loads(payload))
-        for first, last, payload in rows
-    ]
+    items = []
+    for first, last, payload in rows:
+        item = json.loads(payload, object_pairs_hook=_unique)
+        apps = [item["front"]] + [app for screen in item["screens"] for app in screen["apps"]]
+        for app in apps:
+            if "title" in app and not _valid_title(app, settings):
+                del app["title"]
+        items.append(dict(session_id=session_id, first_seen=first, last_seen=last, **item))
+    return items
 
 
 def find_helper(config: Config) -> Path | None:
@@ -377,10 +506,15 @@ class Capture:
                     daemon=True,
                 ).start()
                 if not self.closed.is_set():
+                    context = self.config.context
                     settings = dict(
-                        run=self.run, exclude_bundle_ids=self.config.context.exclude_bundle_ids
+                        run=self.run,
+                        exclude_bundle_ids=context.exclude_bundle_ids,
+                        titles_enabled=context.titles_enabled and regex is not None,
+                        title_allow_bundle_ids=context.title_allow_bundle_ids,
+                        exclude_title_patterns=context.exclude_title_patterns,
                     )
-                    self._send(process, json.dumps(settings).encode() + b"\n")
+                    self._send(process, json.dumps(settings, ensure_ascii=False).encode() + b"\n")
                     self._consume(process)
             except (OSError, sqlite3.Error, RuntimeError, StaleSession):
                 if not self.closed.is_set():
@@ -403,10 +537,21 @@ class Capture:
         finally:
             self.stop()
 
-    @staticmethod
-    def _send(process, line):
-        if os.write(process.stdin.fileno(), line) != len(line):
-            raise OSError("context pipe unavailable")
+    def _send(self, process, line):
+        # Maximal settings can span multiple nonblocking pipe writes.
+        fd = process.stdin.fileno()
+        deadline = min(self.deadline, time.monotonic() + 1)
+        while line:
+            if self.closed.is_set() and line != b"stop\n":
+                raise OSError("context stopped")
+            if time.monotonic() >= deadline:
+                raise OSError("context pipe unavailable")
+            try:
+                line = line[os.write(fd, line) :]
+            except BlockingIOError:
+                if self.closed.is_set():
+                    raise
+                select.select([], [fd], [], 0.05)
 
     def _connect(self):
         # Never create/migrate a replacement database. Reopen to detect file replacement.
@@ -444,7 +589,7 @@ class Capture:
                     self.run,
                     self.session.started_at,
                     time.time(),
-                    self.config.context.exclude_bundle_ids,
+                    settings=self.config.context,
                 )
                 conn = self._connect()
                 try:

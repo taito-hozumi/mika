@@ -440,7 +440,14 @@ def _context_status(config: Config) -> str:
     if config.db_path.exists():
         with db.open_db(config.db_path, read_only=True) as conn:
             count = conn.execute("SELECT count(*) FROM screen_context").fetchone()[0]
-    return f"Screen context: enabled, helper {helper}, {count} saved intervals"
+    allowed = context.title_apps(config.context)
+    level = "Lv.1 (app names only)"
+    if allowed:
+        if context.regex is None:
+            level = "Lv.1 (install the context extra for titles)"
+        else:
+            level = f"Lv.2 configured ({len(allowed)} allowed for titles)"
+    return f"Screen context: enabled, helper {helper}, {count} saved intervals, {level}"
 
 
 def _context_command(args) -> int:
@@ -463,6 +470,7 @@ def _context_command(args) -> int:
                 seconds=args.seconds,
                 radius=args.radius,
                 retention_days=config.context.retention_days,
+                settings=config.context,
             )
     except (ValueError, OverflowError) as exc:
         print(f"mika context: {exc}", file=sys.stderr)
@@ -470,16 +478,20 @@ def _context_command(args) -> int:
     if args.json:
         print(json.dumps(items, ensure_ascii=False))
     else:
+
+        def label(app):
+            return f"{app['name']} ({app['title']})" if "title" in app else app["name"]
+
         for item in items:
             screens = [
-                f"#{screen['d']} " + ", ".join(app["name"] for app in screen["apps"])
+                f"#{screen['d']} " + ", ".join(label(app) for app in screen["apps"])
                 for screen in item["screens"]
             ]
             if item["truncated"]:
                 screens.append("…")
             print(
                 f"{item['first_seen']:.3f}–{item['last_seen']:.3f} "
-                f"layout {item['layout']} front {item['front']['name']} | " + " | ".join(screens)
+                f"layout {item['layout']} front {label(item['front'])} | " + " | ".join(screens)
             )
         if not items:
             print("No screen context in range.")

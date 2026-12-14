@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from legacy_db import create_v4_database
@@ -23,7 +24,13 @@ def test_config_and_init(monkeypatch):
     config = load_config()
     assert not config.context.enabled
     assert tomllib.loads(default_toml(config))["context"] == dict(
-        enabled=False, retention_days=0, exclude_bundle_ids=[], helper_path=""
+        enabled=False,
+        retention_days=0,
+        exclude_bundle_ids=[],
+        helper_path="",
+        titles_enabled=False,
+        title_allow_bundle_ids=[],
+        exclude_title_patterns=[],
     )
     path = config.config_path
     path.parent.mkdir(parents=True)
@@ -51,7 +58,17 @@ def test_config_and_init(monkeypatch):
         dict(exclude_bundle_ids=[" bad"]),
         dict(exclude_bundle_ids=[1]),
         dict(helper_path=" "),
-        dict(titles_enabled=True),
+        dict(titles_enabled=1),
+        dict(title_allow_bundle_ids=["org.app"] * 33),
+        dict(title_allow_bundle_ids=["bad id"]),
+        dict(title_allow_bundle_ids=[1]),
+        dict(exclude_title_patterns="foo"),
+        dict(exclude_title_patterns=["x"] * 33),
+        dict(exclude_title_patterns=["a" * 129]),
+        dict(exclude_title_patterns=["ok", "["]),
+        dict(exclude_title_patterns=["  "]),
+        dict(exclude_title_patterns=[False]),
+        dict(mcp_titles=True),
         dict(mcp_enabled=True),
     ],
 )
@@ -323,6 +340,10 @@ import json, os, sys, time
 from pathlib import Path
 settings=json.loads(sys.stdin.readline())
 Path({str(marker)!r}).write_text(str(os.getpid()))
+if {mode!r}=="ok":
+    assert settings["titles_enabled"]
+    assert settings["title_allow_bundle_ids"] == ["org.editor"]
+    assert settings["exclude_title_patterns"] == ["Hidden"]
 if {mode!r}=="crash":
     print("untrusted stderr",file=sys.stderr)
     raise SystemExit(4)
@@ -331,6 +352,10 @@ if {mode!r}=="hang":
 print("untrusted stdout",flush=True)
 obj=json.loads({event()!r})
 obj.update(run=settings['run'],at=time.time())
+if {mode!r}=="ok":
+    obj["front"]["title"]="token=DummyConfidential"
+    print(json.dumps(obj),flush=True)
+    obj["front"]["title"]="Document"
 print(json.dumps(obj),flush=True)
 for line in sys.stdin:
     if line.strip()=="stop": break
@@ -339,7 +364,16 @@ for line in sys.stdin:
             else "invalid executable"
         )
         helper.chmod(0o700)
-    config = replace(config, context=Context(enabled=mode != "off", helper_path=str(helper)))
+    config = replace(
+        config,
+        context=Context(
+            enabled=mode != "off",
+            helper_path=str(helper),
+            titles_enabled=mode == "ok",
+            title_allow_bundle_ids=("org.editor",),
+            exclude_title_patterns=("Hidden",),
+        ),
+    )
     options = recorder.RecordOptions(
         duration=0.4,
         rotate_seconds=1,
@@ -376,7 +410,12 @@ for line in sys.stdin:
         assert conn.execute("SELECT count(*) FROM recordings").fetchone()[0] == 2
         assert conn.execute("SELECT ended_at FROM sessions").fetchone()[0] is not None
         assert len(ranges(conn)) == int(mode == "ok")
+        if mode == "ok":
+            payload = conn.execute("SELECT payload FROM screen_context").fetchone()[0]
+            assert "DummyConfidential" not in payload
+            assert json.loads(payload)["front"]["title"] == "Document"
     output = capsys.readouterr()
+    assert "DummyConfidential" not in output.out + output.err
     assert "untrusted" not in output.out + output.err
     if mode in ("crash", "missing", "broken"):
         assert "screen context" in output.err
@@ -395,7 +434,9 @@ def test_helper_not_from_path_or_probed(tmp_path, monkeypatch, capsys):
     assert cli.main(["setup"]) == 0
     assert cli.main(["status"]) == 0
     cli.doctor(probe_helper=False)
-    assert capsys.readouterr().out.count("Screen context: enabled, helper available, 0") == 2
+    output = capsys.readouterr().out
+    assert output.count("Screen context: enabled, helper available, 0") == 2
+    assert output.count("Lv.1") == 2
 
 
 def test_stopped_while_waiting_for_db(tmp_path):
@@ -453,3 +494,206 @@ def test_clear_before_ready_does_not_rebind_to_new_epoch(monkeypatch):
         assert capture.closed.is_set()
     finally:
         os.close(fd)
+
+
+TITLES = Context(enabled=True, titles_enabled=True, title_allow_bundle_ids=("org.editor",))
+
+
+def test_title_config_and_environment():
+    env = {"MIKA_CONTEXT_TITLES_ENABLED": "true", "MIKA_TITLE_ALLOW_BUNDLE_IDS": "org.Editor"}
+    assert parse_config({}, env).context == Context()
+    raw = dict(
+        titles_enabled=True,
+        title_allow_bundle_ids=["Org.Editor"] * 32,
+        exclude_title_patterns=["例" * 128] * 32,
+    )
+    settings = parse_config({"context": raw}, {}).context
+    assert settings.title_allow_bundle_ids == ("org.editor",) * 32
+    assert settings.exclude_title_patterns == ("例" * 128,) * 32
+    assert settings.titles_enabled
+
+
+def titled(title, settings=TITLES, **changes):
+    app = dict(APP, title=title, **changes)
+    return context.decode_line(
+        event(front=app, screens=[dict(d=1, apps=[app])]), "test", 100, 100, settings=settings
+    )
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        42,
+        None,
+        "",
+        " ",
+        " a",
+        "a  b",
+        "a\nb",
+        "a\u2066b",
+        "a\u202eb",
+        "a\u200bb",
+        "a\ud800",
+        "e\u0301" * 121,
+        "🇯🇵" * 65,
+        "a" * 121,
+        "IncOgNiTo",
+        "Private Browsing",
+        "InPrivate",
+        "シークレット",
+        "プライベート",
+        "https://example.invalid",
+        "demo@example.invalid",
+        "ｓｋ－Dummy",
+        "ghp_Dummy",
+        "gho_Dummy",
+        "github_pat_Dummy",
+        "xoxb-Dummy",
+        "xoxp-Dummy",
+        "AIzaDummy",
+        "AKIADummy",
+        "Bearer Dummy",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "password =Dummy",
+        "token=Dummy",
+        "secret=Dummy",
+        "ＴＯＫＥＮ＝Dummy",
+    ],
+)
+def test_title_rejection_is_generic(title):
+    with pytest.raises(ValueError, match="^invalid title$"):
+        titled(title)
+
+
+def test_title_permission_and_limits(monkeypatch):
+    for title in ["e\u0301" * 120, "🇯🇵" * 64, "あ" * 120]:
+        assert json.loads(titled(title).payload)["front"]["title"] == title
+    for settings in [
+        replace(TITLES, titles_enabled=False),
+        replace(TITLES, title_allow_bundle_ids=()),
+        replace(TITLES, title_allow_bundle_ids=("org.editor.helper",)),
+        replace(TITLES, exclude_bundle_ids=("org.editor",)),
+        replace(TITLES, exclude_title_patterns=(r"^Draft\d+$",)),
+    ]:
+        with pytest.raises(ValueError):
+            titled("Ｄｒａｆｔ１", settings)
+    with pytest.raises(ValueError):
+        titled("Draft", name="SecurityAgent")
+    monkeypatch.setattr(context, "regex", None)
+    with pytest.raises(ValueError):
+        titled("Draft")
+
+
+def test_browser_override_and_helper_names():
+    for root in context._BROWSERS:
+        for suffix in ("", ".helper", "-helper"):
+            key = root + suffix
+            settings = replace(TITLES, title_allow_bundle_ids=(key,))
+            with pytest.raises(ValueError):
+                titled("Test", settings, id=key.upper())
+            context.decode_line(event(front=dict(APP, id=key)), "test", 100, 100, settings=settings)
+    titled(
+        "Draft",
+        replace(TITLES, title_allow_bundle_ids=("com.google.chromebook",)),
+        id="com.google.chromebook",
+    )
+
+
+def test_history_rechecks_policy_and_cli(capsys):
+    config = load_config()
+    config.config_path.parent.mkdir(parents=True)
+    config.config_path.write_text(
+        "[context]\nenabled=true\ntitles_enabled=true\n"
+        'title_allow_bundle_ids=["org.Editor", "com.apple.Safari"]\n'
+    )
+    with db.open_db(config.db_path) as conn:
+        session = new_session(conn)
+        sample = titled("Draft")
+        assert context.Intervals(session).add(conn, sample, 0)
+        sid = session.session_id
+        for settings in [
+            Context(),
+            replace(TITLES, titles_enabled=False),
+            replace(TITLES, title_allow_bundle_ids=()),
+            replace(TITLES, exclude_bundle_ids=("org.editor",)),
+            replace(TITLES, exclude_title_patterns=("Dra.t",)),
+        ]:
+            items = context.read_context(conn, session_id=sid, settings=settings)
+            assert items[0]["front"] == APP
+            assert items[0]["screens"][0]["apps"] == [APP]
+        assert conn.execute("SELECT payload FROM screen_context").fetchone()[0] == sample.payload
+    args = ["context", "show", "--session", str(sid)]
+    assert cli.main(args) == 0
+    assert capsys.readouterr().out.count("エディタ (Draft)") == 2
+    assert cli.main([*args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["front"]["title"] == "Draft"
+    assert cli.main(["status"]) == 0
+    cli.doctor(probe_helper=False)
+    assert capsys.readouterr().out.count("Lv.2 configured (1 allowed for titles)") == 2
+    with config.config_path.open("a") as out:
+        out.write('exclude_title_patterns=["Draft"]\n')
+    for flags in ([], ["--json"]):
+        assert cli.main([*args, *flags]) == 0
+        output = capsys.readouterr()
+        assert "Draft" not in output.out + output.err
+        assert "title" not in output.out
+    config.config_path.write_text("[context]\nenabled=true\n")
+    assert cli.main(["status"]) == 0
+    assert "Lv.1" in capsys.readouterr().out
+
+
+def test_history_rejects_unsafe_legacy_titles(tmp_path):
+    with db.open_db(tmp_path / "store") as conn:
+        session = new_session(conn)
+        data = json.loads(titled("Draft").payload)
+        data["front"]["id"] = "com.apple.Passwords"
+        data["screens"][0]["apps"] = [
+            dict(APP, id="com.apple.Safari", title="Draft"),
+            dict(APP, title="secret=Dummy"),
+        ]
+        settings = replace(
+            TITLES, title_allow_bundle_ids=("com.apple.passwords", "com.apple.safari", "org.editor")
+        )
+        context.Intervals(session).add(conn, context.Sample(1, 100, json.dumps(data)), 0)
+        items = context.read_context(conn, session_id=session.session_id, settings=settings)
+        assert "title" not in json.dumps(items)
+
+
+def test_screen_titles_checked_independently():
+    apps = [dict(APP, title="Draft", id=key) for key in ("org.a", "org.b", "org.c")]
+    settings = replace(TITLES, title_allow_bundle_ids=("org.a", "org.b", "org.c"))
+    for screen_apps in (apps, [dict(APP, title="Draft")], [dict(apps[0], title="token=Dummy")]):
+        line = event(screens=[dict(d=1, apps=screen_apps)])
+        with pytest.raises(ValueError):
+            context.decode_line(line, "test", 100, 100, settings=settings)
+    context.decode_line(
+        event(screens=[dict(d=1, apps=apps[:2])]), "test", 100, 100, settings=settings
+    )
+
+
+def test_large_settings_survive_short_pipe_writes(monkeypatch):
+    capture = context.Capture(load_config(), lambda _: None)
+    payload = (
+        json.dumps(
+            {
+                "run": capture.run,
+                "title_allow_bundle_ids": ["a" * 255] * 32,
+                "exclude_bundle_ids": ["b" * 255] * 32,
+                "exclude_title_patterns": ["例" * 128] * 32,
+                "titles_enabled": True,
+            },
+            ensure_ascii=False,
+        ).encode()
+        + b"\n"
+    )
+    assert context.MAX_LINE < len(payload) <= 49152
+    received = bytearray()
+
+    def write(fd, data):
+        received.extend(data[:4096])
+        return min(4096, len(data))
+
+    with monkeypatch.context() as m:
+        m.setattr(context.os, "write", write)
+        capture._send(SimpleNamespace(stdin=SimpleNamespace(fileno=lambda: 1)), payload)
+    assert received == payload

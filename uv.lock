@@ -445,6 +445,9 @@ asr = [
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "onnxruntime" },
 ]
+context = [
+    { name = "regex" },
+]
 mcp = [
     { name = "mcp" },
 ]
@@ -461,6 +464,7 @@ setup = [
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
+    { name = "regex" },
     { name = "ruff" },
 ]
 
@@ -472,14 +476,16 @@ requires-dist = [
     { name = "numpy", marker = "extra == 'search'", specifier = ">=1.26" },
     { name = "onnxruntime", marker = "extra == 'asr'", specifier = ">=1.20" },
     { name = "onnxruntime", marker = "extra == 'search'", specifier = ">=1.20" },
+    { name = "regex", marker = "extra == 'context'", specifier = ">=2024.11.6" },
     { name = "tokenizers", marker = "extra == 'search'", specifier = ">=0.20" },
     { name = "tomlkit", marker = "extra == 'setup'", specifier = ">=0.13" },
 ]
-provides-extras = ["setup", "mcp", "asr", "search"]
+provides-extras = ["setup", "context", "mcp", "asr", "search"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "pytest" },
+    { name = "regex", specifier = ">=2024.11.6" },
     { name = "ruff" },
 ]
 

@@ -5,6 +5,9 @@ import MikaContextCore
 struct Settings: Decodable {
     let run: String
     let exclude_bundle_ids: [String]
+    let titles_enabled: Bool?
+    let title_allow_bundle_ids: [String]?
+    let exclude_title_patterns: [String]?
 }
 
 func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
@@ -21,7 +24,7 @@ DispatchQueue.global().async {
         var byte: UInt8 = 0
         guard result > 0, read(STDIN_FILENO, &byte, 1) == 1 else { _exit(0) }
         if byte != 10 {
-            guard bytes.count < 16384 else { _exit(1) }
+            guard bytes.count < (configured ? 16384 : 49152) else { _exit(1) }
             bytes.append(byte)
             continue
         }
@@ -74,7 +77,7 @@ func application(_ process: NSRunningApplication?, before: Date) -> App? {
     guard let process, !process.isTerminated, let id = process.bundleIdentifier,
           let name = process.localizedName, let launch = process.launchDate,
           launch <= before else { return nil }
-    return App(id, name)
+    return App(id, name, pid: process.processIdentifier)
 }
 
 func windows(before: Date) -> [Window]? {
@@ -100,6 +103,7 @@ func windows(before: Date) -> [Window]? {
 final class Observer {
     let run: String
     let policy: Policy
+    let titles: TitleWorker<Accessibility>?
     var gate = SessionGate()
     var schedule = Schedule(start: uptime())
     var layout = Layout()
@@ -108,6 +112,11 @@ final class Observer {
     init(_ settings: Settings) {
         run = settings.run
         policy = Policy(excluding: settings.exclude_bundle_ids)
+        titles = TitlePolicy(enabled: settings.titles_enabled ?? false,
+                             allow: settings.title_allow_bundle_ids ?? [],
+                             patterns: settings.exclude_title_patterns ?? []).map {
+            TitleWorker(AXReader(Accessibility(), policy: $0, clock: uptime))
+        }
     }
 
     func start() {
@@ -160,13 +169,26 @@ final class Observer {
         guard let screens = policy.observe(front: front, layout: layout, windows: list) else { return }
         let snapshot = Snapshot(run: run, seq: sequence, at: now.timeIntervalSince1970,
                                 layout: layout, front: front, screens: screens)
+        func current(_ target: App) -> Bool {
+            guard self.sequence == snapshot.seq, self.gate.generation == generation,
+                  self.gate.check(sessionActive()), active == displays(),
+                  !process.isTerminated, process.isActive,
+                  workspace.frontmostApplication == process else { return false }
+            let running = NSRunningApplication(processIdentifier: target.pid)
+            return application(running, before: now) == target.withoutTitle
+        }
+        func send(_ result: Snapshot) {
+            guard current(front), let line = try? result.line() else { return }
+            do { try FileHandle.standardOutput.write(contentsOf: line) } catch { _exit(1) }
+        }
         // Allow pending session notifications to invalidate this acquisition.
         DispatchQueue.main.async {
-            guard self.gate.generation == generation, self.gate.check(sessionActive()),
-                  active == displays(), !process.isTerminated, process.isActive,
-                  workspace.frontmostApplication == process,
-                  let line = try? snapshot.line() else { return }
-            do { try FileHandle.standardOutput.write(contentsOf: line) } catch { _exit(1) }
+            guard current(front) else { return }
+            if let titles = self.titles {
+                titles.submit(snapshot, windows: list, current: current, deliver: send)
+            } else {
+                send(snapshot)
+            }
         }
     }
 }

@@ -64,7 +64,17 @@ package struct Layout {
 package struct App: Encodable, Equatable {
     package let id, name: String
 
-    package init?(_ id: String, _ name: String) {
+    package let pid: Int32
+    package var withoutTitle: App {
+        var app = self
+        app.title = nil
+        return app
+    }
+    var title: String?
+    private enum CodingKeys: CodingKey { case id, name, title }
+
+    package init?(_ id: String, _ name: String, pid: Int32 = 0) {
+        self.pid = pid
         guard (1...255).contains(id.utf8.count),
               id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
                   || (97...122).contains($0) || [45, 46, 95].contains($0) }) else { return nil }
@@ -101,7 +111,11 @@ package struct Window {
 
 package struct Screen: Encodable {
     package let d: Int
-    package let apps: [App]
+    package var apps: [App]
+    // Coordinates and process IDs never enter the wire format.
+    let frontCandidates: Set<Rect>
+    let targets: [Int: Rect]
+    private enum CodingKeys: CodingKey { case d, apps }
 }
 
 package struct Policy {
@@ -153,6 +167,7 @@ package struct Policy {
         }
         return layout.screens.enumerated().map { offset, display in
             var covered = [UInt64](repeating: 0, count: 36)
+            var frontCandidates = Set<Rect>()
             var best: [String: (area: Int, z: Int, app: App)] = [:]
             for (z, window) in visible.enumerated() {
                 let (mask, rows) = window.bounds.cells(on: display.bounds)
@@ -165,13 +180,18 @@ package struct Policy {
                 guard area * 20 >= 64 * 36, window.layer == 0,
                       window.bounds.width >= 80, window.bounds.height >= 60,
                       let app = window.app, !hidden(app, owner: window.owner) else { continue }
+                if app.pid == front.pid && app.id == front.id { frontCandidates.insert(window.bounds) }
                 let key = app.id.lowercased()
                 if area > (best[key]?.area ?? 0) { best[key] = (area, z, app) }
             }
             let ranked = best.values.sorted {
                 $0.area == $1.area ? $0.z < $1.z : $0.area > $1.area
             }
-            return Screen(d: offset + 1, apps: ranked.prefix(3).map(\.app))
+            let top = ranked.prefix(3)
+            let nearest = top.indices.sorted { top[$0].z < top[$1].z }.prefix(2)
+            let targets = Dictionary(uniqueKeysWithValues: nearest.map { ($0, visible[top[$0].z].bounds) })
+            return Screen(d: offset + 1, apps: top.map(\.app),
+                          frontCandidates: frontCandidates, targets: targets)
         }
     }
 }
@@ -179,11 +199,11 @@ package struct Policy {
 package struct Snapshot: Encodable {
     let v = 1
     let run: String
-    let seq: Int
+    package let seq: Int
     let at: Double
     let layout: Int
-    let front: App
-    let screens: [Screen]
+    var front: App
+    var screens: [Screen]
     let truncated: Bool
 
     package init(run: String, seq: Int, at: Double, layout: Layout, front: App, screens: [Screen]) {
