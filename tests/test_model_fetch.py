@@ -129,6 +129,80 @@ def test_failed_transfer_keeps_source_and_cleans_stage(mock, capsys, bad):
     assert not list(CATALOG["vad"].directory(config.data_dir).parent.iterdir())
 
 
+@pytest.mark.parametrize(
+    "host",
+    [
+        "huggingface.co",
+        "cdn-lfs.huggingface.co",
+        "cdn-lfs.hf.co",
+        "cdn-lfs-us-1.hf.co",
+        "cdn-lfs-eu-1.hf.co",
+        "us.aws.cdn.hf.co",
+        "us.gcp.cdn.hf.co",
+        "eu.aws.cdn.hf.co",
+        "edge.cdn.hf.co",
+        "cas-bridge.xethub.hf.co",
+        "cas-server.xethub.hf.co",
+        "transfer.xethub.hf.co",
+        "transfer.xethub-eu.hf.co",
+    ],
+)
+def test_huggingface_redirect(mock, host):
+    urls, replies = mock
+    asset = CATALOG["asr"].files[0]
+    redirect = f"https://{host}/signed"
+    replies.append(Response(status=302, Location=redirect))
+    model_fetch._stream(asset, io.BytesIO())
+    assert urls == [asset.url, redirect]
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "http://us.aws.cdn.hf.co/file",
+        "https://user@us.aws.cdn.hf.co/file",
+        "https://us.aws.cdn.hf.co:443/file",
+        "https://us.aws.cdn.hf.co./file",
+        "https://us.aws.cdn.hf.co.evil.invalid/file",
+        "https://evil-cdn.hf.co/file",
+        "https://other.hf.co/file",
+        "https://raw.githubusercontent.com/file",
+        "https://us..cdn.hf.co/file",
+        "https://-us.aws.cdn.hf.co/file",
+        "https://us-.aws.cdn.hf.co/file",
+        "https://bad_label.xethub.hf.co/file",
+        f"https://{'a' * 64}.cdn.hf.co/file",
+    ],
+)
+def test_reject_unsafe_redirect_after_cdn_hop(mock, location):
+    urls, replies = mock
+    asset = CATALOG["asr"].files[0]
+    cdn = "https://cas-bridge.xethub.hf.co/file"
+    replies.extend([Response(status=302, Location=cdn), Response(status=302, Location=location)])
+    with pytest.raises(ValueError, match="Rejected download"):
+        model_fetch._stream(asset, io.BytesIO())
+    assert urls == [asset.url, cdn]
+
+
+@pytest.mark.parametrize("host", ["huggingface.co", "us.aws.cdn.hf.co", "cdn-lfs.hf.co"])
+def test_github_redirect_stays_on_github(mock, host):
+    urls, replies = mock
+    asset = CATALOG["vad"].files[0]
+    replies.append(Response(status=302, Location=f"https://{host}/file"))
+    with pytest.raises(ValueError, match="Rejected download"):
+        model_fetch._stream(asset, io.BytesIO())
+    assert urls == [asset.url]
+
+
+@pytest.mark.parametrize("host", ["us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co"])
+def test_cdn_cannot_be_origin(mock, host):
+    urls, _ = mock
+    asset = replace(CATALOG["asr"].files[0], url=f"https://{host}/file")
+    with pytest.raises(ValueError, match="Rejected download"):
+        model_fetch._stream(asset, io.BytesIO())
+    assert not urls
+
+
 def test_search_origins_retry_redirect_and_cache(mock, capsys):
     urls, replies = mock
     redirect = "https://cas-bridge.xethub.hf.co/signed"

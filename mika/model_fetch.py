@@ -18,13 +18,20 @@ from mika.model_catalog import Asset, Model
 from mika.storage import mkdir_private
 
 _ORIGINS = {"huggingface.co", "raw.githubusercontent.com"}
-_HOSTS = _ORIGINS | {
-    "cdn-lfs.huggingface.co",
-    "cdn-lfs.hf.co",
-    "cdn-lfs-us-1.hf.co",
-    "cdn-lfs-eu-1.hf.co",
-    "cas-bridge.xethub.hf.co",
-}
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_HF_CDN = re.compile(
+    r"cdn-lfs\.huggingface\.co"
+    r"|cdn-lfs(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?\.hf\.co"
+    r"|.+\.(?:cdn|xethub(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?)\.hf\.co"
+)
+
+
+def _hf_cdn_host(netloc: str) -> bool:
+    return (
+        len(netloc) <= 253
+        and all(_DNS_LABEL.fullmatch(label) for label in netloc.split("."))
+        and _HF_CDN.fullmatch(netloc) is not None
+    )
 
 
 class _ManualRedirect(HTTPRedirectHandler):
@@ -39,9 +46,15 @@ def _stream(asset: Asset, target):
     opener = build_opener(ProxyHandler({}), _ManualRedirect())
     opener.addheaders = [("User-Agent", "Mika-init")]
     url = asset.url
-    for hop in range(5):
+    origin = urlsplit(url).netloc
+    if origin not in _ORIGINS:
+        raise ValueError("Rejected download origin or redirect")
+    for _ in range(5):
         parsed = urlsplit(url)
-        if parsed.scheme != "https" or parsed.netloc not in (_HOSTS if hop else _ORIGINS):
+        if parsed.scheme != "https" or (
+            parsed.netloc != origin
+            and not (origin == "huggingface.co" and _hf_cdn_host(parsed.netloc))
+        ):
             raise ValueError("Rejected download origin or redirect")
         with opener.open(Request(url), timeout=30) as response:
             if response.status in (301, 302, 303, 307, 308):
