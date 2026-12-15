@@ -1,11 +1,11 @@
 import Foundation
 
 public enum Source: String, Decodable, Sendable {
-  case mic, both, system
+  case mic, both, system, external
 }
 
 public enum Capture: String, Decodable, Sendable {
-  case idle, starting, recording, stopping, unknown
+  case idle, starting, recording, stopping, external, unknown
 }
 
 // A required JSON key whose value may explicitly be null.
@@ -65,10 +65,21 @@ public struct Status: Decodable, Sendable {
   public let configDir: String
   public let transcribe: Bool
   public let activeSessions, pendingChunks, processingChunks, failedChunks: Int
+  public let externalActiveSessions, audioRetentionDays: Int?
+  public let localRecordingAllowed: Bool?
+  public let lastAudioAt: Double?
   public let recording: Recording
   public var recentSegments: [Segment]
   @Nullable public var devices: Devices?
   public let warnings: [Warning]
+
+  // Older schema 1 CLIs have no permission field. Never infer permission from a
+  // partially upgraded response, or let a stray true override an active session.
+  public var permitsStart: Bool {
+    let legacy = externalActiveSessions == nil && audioRetentionDays == nil && lastAudioAt == nil
+    return setup == .ready && recording.state == .idle && activeSessions == 0
+      && (localRecordingAllowed ?? legacy)
+  }
 
   static func parse(_ data: Data) throws -> Status {
     let decoder = JSONDecoder()
@@ -79,7 +90,9 @@ public struct Status: Decodable, Sendable {
     guard s.schemaVersion == 1, s.configDir.hasPrefix("/"), counts.allSatisfy({ $0 >= 0 }),
       s.recentSegments.count <= 5,
       s.recentSegments.allSatisfy({ $0.id > 0 && $0.recordingId > 0 && !$0.text.isEmpty }),
-      s.warnings.allSatisfy({ $0.track != .both && !$0.code.isEmpty }),
+      (0...s.activeSessions).contains(s.externalActiveSessions ?? 0),
+      (s.audioRetentionDays ?? 0) >= 0,
+      s.warnings.allSatisfy({ $0.track != .both && $0.track != .external && !$0.code.isEmpty }),
       s.devices?.mic?.uid.isEmpty != true,
       s.devices?.inputs.allSatisfy({ !$0.uid.isEmpty && ($0.inputChannels ?? 1) > 0 }) != false
     else { throw ProtocolError.invalid }
@@ -93,8 +106,14 @@ public struct Status: Decodable, Sendable {
         r.isRecording == (r.state == .idle ? false : nil),
         r.state != .idle || s.activeSessions == 0
       else { throw ProtocolError.invalid }
+    case .external:
+      guard s.activeSessions > 0, s.externalActiveSessions == s.activeSessions,
+        r.source == .external, r.isRecording == true, r.sessionId == nil, r.readyAt == nil,
+        s.localRecordingAllowed == false
+      else { throw ProtocolError.invalid }
     case .starting, .recording, .stopping:
-      guard s.activeSessions == 1, (r.sessionId ?? 0) > 0, r.source != nil,
+      guard s.activeSessions == 1, (s.externalActiveSessions ?? 0) == 0,
+        (r.sessionId ?? 0) > 0, r.source != nil, r.source != .external,
         r.isRecording == (r.state == .recording ? true : nil),
         r.state != .recording || r.readyAt != nil,
         r.state != .starting || r.readyAt == nil

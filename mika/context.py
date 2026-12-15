@@ -1,4 +1,4 @@
-"""Local app observations. Only the recorder assigns store and session identities."""
+"""Local app observations bound to one recording session and store."""
 
 import atexit
 import json
@@ -13,11 +13,12 @@ import subprocess
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from mika import db
-from mika.config import Config, Context
+from mika.config import Config, Context, load_config
 
 try:
     import regex  # Extended grapheme clusters and bounded matching of user-supplied patterns.
@@ -258,17 +259,23 @@ class Session:
     session_id: int
     started_at: float
     epoch: int
+    database: tuple[Path, os.stat_result] | None = None
+
+    def check_file(self):
+        if self.database:
+            path, original = self.database
+            if not os.path.samestat(original, path.stat()):
+                raise StaleSession
 
     def check(self, conn):
-        if (
-            not self.store_id
-            or not conn.execute(
-                """SELECT 1 FROM sessions s, index_state i, context_state c
+        self.check_file()
+        matches = conn.execute(
+            """SELECT 1 FROM sessions s, index_state i, context_state c
                WHERE s.id=? AND s.started_at=? AND s.ended_at IS NULL
                  AND i.id=1 AND i.store_id=? AND c.id=1 AND c.epoch=?""",
-                (self.session_id, self.started_at, self.store_id, self.epoch),
-            ).fetchone()
-        ):
+            (self.session_id, self.started_at, self.store_id, self.epoch),
+        ).fetchmany(2)
+        if not self.store_id or len(matches) != 1:
             raise StaleSession
 
 
@@ -319,6 +326,7 @@ class Intervals:
                 )
                 if not inserted.rowcount:
                     return False
+            self.session.check_file()
             if stopped and stopped.is_set():
                 raise StaleSession
         self.first, self.previous, self.tick = first, sample, monotonic
@@ -412,6 +420,46 @@ def read_context(
                 del app["title"]
         items.append(dict(session_id=session_id, first_seen=first, last_seen=last, **item))
     return items
+
+
+def read_screen_context(
+    db_path: Path,
+    store_id: str,
+    config: Config,
+    recording_id: int,
+    seconds: float,
+    radius: float = 30,
+    include_titles: bool = False,
+) -> dict:
+    """Read a bounded MCP-safe view. Reload the original TOML even for a cached Config."""
+    requested = config.context
+    if not (requested.enabled and requested.mcp_enabled):
+        raise ValueError("screen context is disabled for MCP")
+    with db.open_db(db_path, read_only=True) as conn:
+        conn.execute("BEGIN")
+        if not isinstance(store_id, str) or not store_id or db.store_id(conn) != store_id:
+            raise StaleSession("screen context store changed")
+        current = load_config({"MIKA_CONFIG": str(config.config_path)}).context
+        # Neither a cached caller nor a later TOML edit may broaden the other's permissions.
+        if requested != current:
+            days = (requested.retention_days, current.retention_days)
+            current = replace(
+                current,
+                retention_days=min(filter(None, days), default=0),
+                exclude_bundle_ids=current.exclude_bundle_ids + requested.exclude_bundle_ids,
+                mcp_titles=current.mcp_titles and requested.mcp_titles,
+                title_allow_bundle_ids=tuple(title_apps(current) & title_apps(requested)),
+                exclude_title_patterns=current.exclude_title_patterns
+                + requested.exclude_title_patterns,
+            )
+        return mcp_screen_context(
+            conn,
+            replace(config, context=current),
+            recording_id=recording_id,
+            seconds=seconds,
+            radius=radius,
+            include_titles=include_titles,
+        )
 
 
 def mcp_screen_context(
@@ -573,8 +621,10 @@ def _reap(process):
 class Capture:
     """One optional recorder companion. The audio path never reads, writes or joins its pipes."""
 
-    def __init__(self, config: Config, warn):
+    def __init__(self, config: Config, warn, *, db_path: Path | None = None):
         self.config = config
+        self.db_path = db_path or config.db_path
+        self._thread: threading.Thread | None = None
         self.warn = warn
         self.run = secrets.token_hex(16)
         self.session: Session | None = None
@@ -589,16 +639,31 @@ class Capture:
             self.session = Session(store, session_id, started_at, row[0])
 
     def start(self):
-        if self.closed.is_set():
+        if self.closed.is_set() or self._thread is not None:
             return
         try:
-            threading.Thread(target=self._run, name="mika-context", daemon=True).start()
+            self._thread = threading.Thread(target=self._run, name="mika-context", daemon=True)
+            self._thread.start()
         except RuntimeError:
+            self._thread = None
+            self.stop()
             self.warn("screen context unavailable (supervisor)")
 
     def stop(self):
         self.deadline = min(self.deadline, time.monotonic() + 1)
         self.closed.set()
+
+    def close(self):
+        """Stop and wait for the helper to exit. The audio recorder uses nonblocking stop()."""
+        self.stop()
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
     def _read(self, stream):
         gap = False
@@ -657,6 +722,7 @@ class Capture:
                     daemon=True,
                 ).start()
                 if not self.closed.is_set():
+                    self._check()
                     context = self.config.context
                     settings = dict(
                         run=self.run,
@@ -707,14 +773,16 @@ class Capture:
                     raise
                 select.select([], [fd], [], 0.05)
 
-    def _connect(self):
+    def _connect(self, *, read_only=False):
         # Never create/migrate a replacement database. Reopen to detect file replacement.
-        conn = sqlite3.connect(self.config.db_path.as_uri() + "?mode=rw", uri=True, timeout=0.05)
-        conn.execute("PRAGMA foreign_keys=ON")
+        self.session.check_file()
+        mode = "ro" if read_only else "rw"
+        conn = sqlite3.connect(self.db_path.as_uri() + f"?mode={mode}", uri=True, timeout=0.05)
+        conn.execute("PRAGMA query_only=ON" if read_only else "PRAGMA foreign_keys=ON")
         return conn
 
     def _check(self):
-        conn = self._connect()
+        conn = self._connect(read_only=True)
         try:
             self.session.check(conn)
         finally:
@@ -723,12 +791,24 @@ class Capture:
     def _consume(self, process):
         intervals = Intervals(self.session)
         heartbeat = time.monotonic() + 5
+        # An external owner can end or clear the session even while the helper is silent.
+        check_at = time.monotonic() + 0.2 if self.session.database else heartbeat
         warned = False
         while not self.closed.is_set():
-            if time.monotonic() >= heartbeat:
-                self._check()
-                self._send(process, b"ping\n")
-                heartbeat = time.monotonic() + 5
+            if time.monotonic() >= check_at:
+                try:
+                    self._check()
+                except sqlite3.OperationalError as exc:
+                    if not db.is_transient_error(exc):
+                        raise
+                    intervals.gap()
+                    check_at = time.monotonic() + 0.2
+                else:
+                    now = time.monotonic()
+                    if now >= heartbeat:
+                        self._send(process, b"ping\n")
+                        heartbeat = now + 5
+                    check_at = min(now + 0.2, heartbeat) if self.session.database else heartbeat
             try:
                 line, tick, gap, received_at = self.pending.get(timeout=0.05)
             except queue.Empty:
@@ -757,3 +837,56 @@ class Capture:
                 if not warned:
                     self.warn("screen context sample dropped (invalid data or database busy)")
                     warned = True
+
+
+def attach_session_capture(
+    db_path: Path,
+    store_id: str,
+    session_id: int,
+    *,
+    expected_started_at: float,
+    config: Config,
+    expected_clear_generation: int | None = None,
+    warn: Callable[[str], None] | None = None,
+) -> Capture:
+    """Start app-name-only collection on an existing open session. Use with or close().
+
+    Pin the current clear generation at attachment, or supply a previously observed one
+    to reject a clear that happened before attachment. Never create or recover a session.
+    """
+    if not config.context.enabled:
+        raise ValueError("screen context is disabled")
+    if (
+        not isinstance(store_id, str)
+        or not store_id
+        or type(session_id) is not int
+        or not 0 < session_id < 2**63
+        or type(expected_started_at) not in (int, float)
+        or not math.isfinite(expected_started_at)
+        or (
+            expected_clear_generation is not None
+            and (
+                type(expected_clear_generation) is not int
+                or not 0 <= expected_clear_generation < 2**63
+            )
+        )
+    ):
+        raise ValueError("invalid session identity or clear generation")
+    path = db_path.absolute()
+    original = path.stat()
+    with db.open_db(path, read_only=True) as conn:
+        conn.execute("BEGIN")
+        row = conn.execute("SELECT epoch FROM context_state WHERE id=1").fetchone()
+        if not row or type(row[0]) is not int or row[0] < 0:
+            raise StaleSession
+        if expected_clear_generation is not None and row[0] != expected_clear_generation:
+            raise StaleSession
+        session = Session(store_id, session_id, expected_started_at, row[0], (path, original))
+        session.check(conn)
+    settings = replace(
+        config.context, titles_enabled=False, title_allow_bundle_ids=(), exclude_title_patterns=()
+    )
+    capture = Capture(replace(config, context=settings), warn or (lambda _: None), db_path=path)
+    capture.session = session
+    capture.start()
+    return capture

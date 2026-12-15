@@ -3,6 +3,12 @@ import Foundation
 private struct Suggestion: Decodable {
   let cli: String
   let environment: [String: String]
+  let viewOnly: Bool?
+
+  enum CodingKeys: String, CodingKey {
+    case cli, environment
+    case viewOnly = "view_only"
+  }
 }
 
 extension Configuration {
@@ -50,7 +56,10 @@ extension Configuration {
       let data = try? Data(contentsOf: hint),
       let suggestion = try? JSONDecoder().decode(Suggestion.self, from: data)
     {
-      found.append(.init(executable: suggestion.cli, overrides: suggestion.environment))
+      found.append(
+        .init(
+          executable: suggestion.cli, overrides: suggestion.environment,
+          viewOnly: suggestion.viewOnly ?? false))
     }
     var dir = app.deletingLastPathComponent()
     while dir.path != "/" {

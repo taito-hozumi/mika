@@ -361,6 +361,8 @@ def _status_json(args: argparse.Namespace) -> int:
         state="unknown", is_recording=None, source=None, session_id=None, ready_at=None
     )
     counts = db.Status(0, 0, 0, 0, ())
+    external = 0
+    last_audio_at = None
     try:
         config.db_path.stat()
     except FileNotFoundError:
@@ -372,16 +374,25 @@ def _status_json(args: argparse.Namespace) -> int:
         with db.open_db(config.db_path, read_only=True) as conn:
             conn.execute("BEGIN")
             counts = db.get_status(conn, 5 if args.recent is None else args.recent)
+            last_audio_at = conn.execute(
+                "SELECT MAX(started_at + duration_seconds) FROM recordings"
+            ).fetchone()[0]
             if counts.active_sessions == 0:
                 recording.update(state="idle", is_recording=False)
-            elif counts.active_sessions == 1:
-                session_id, started_at = conn.execute(
+            else:
+                store = db.store_id(conn)
+                for session_id, started_at in conn.execute(
                     "SELECT id, started_at FROM sessions WHERE ended_at IS NULL"
-                ).fetchone()
-                live = recorder.read_live(config, db.store_id(conn), session_id, started_at)
-                if live is not None:
-                    warnings.extend(live.pop("warnings"))
-                    recording.update(live)
+                ):
+                    live = recorder.read_live(config, store, session_id, started_at)
+                    if live is None:
+                        continue
+                    if live["state"] == "external":
+                        external += 1
+                    # Mixed ownership and multiple local writers remain ambiguous.
+                    if counts.active_sessions == 1 or external == counts.active_sessions:
+                        warnings.extend(live.pop("warnings"))
+                        recording.update(live)
         if recording["state"] == "unknown":
             warnings.append(
                 dict(
@@ -418,6 +429,10 @@ def _status_json(args: argparse.Namespace) -> int:
         transcribe=config.record.transcribe,
         recording=recording,
         active_sessions=counts.active_sessions,
+        external_active_sessions=external,
+        local_recording_allowed=setup_state == "ready" and counts.active_sessions == 0,
+        last_audio_at=last_audio_at,
+        audio_retention_days=config.audio_retention_days,
         pending_chunks=counts.pending_chunks,
         processing_chunks=counts.processing_chunks,
         failed_chunks=counts.failed_chunks,

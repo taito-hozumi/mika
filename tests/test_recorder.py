@@ -541,6 +541,9 @@ def test_files_left_unregistered_keep_the_session_open_for_recovery(helper, monk
     assert [duration for _, _, duration in recordings()] == [1.0]
     err = capsys.readouterr().err
     assert "the session stays open" in err
+    assert (load_config().data_dir / "run" / "1.state").is_file()
+    assert cli.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["recording"]["state"] == "unknown"
     # The next run registers the file once the database is free and closes the session at the
     # end of its last file.
     locked.clear()
@@ -553,6 +556,19 @@ def test_files_left_unregistered_keep_the_session_open_for_recovery(helper, monk
     assert ended_at == pytest.approx(last_end)
     assert_released(1)
     assert "recovered session 1" in capsys.readouterr().err
+
+
+def test_unrecovered_local_session_without_publication_is_unknown(capsys):
+    config = _new_store()
+    sid, lock, _, _ = recorder._create_session(config)
+    os.close(lock)  # Writer died before publishing run/<id>.state.
+    assert_released(sid)
+    assert cli.main(["status", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["recording"]["state"] == "unknown"
+    assert status["recording"]["is_recording"] is None
+    assert status["warnings"][0]["code"] == "session_unverified"
+    assert status["external_active_sessions"] == 0 and not status["local_recording_allowed"]
 
 
 def test_recovery_skips_live_and_foreign_sessions(tmp_path):
@@ -2306,6 +2322,20 @@ def test_managed_private_run_required_normal_cli_still_saves(managed, tmp_path, 
     assert recordings() and not list(outside.iterdir())
 
 
+def test_managed_session_rechecks_for_other_writers(managed, tmp_path):
+    sid = ingest.start(load_config(), 10)
+    with subprocess.Popen(
+        [*managed, "--duration", "0.1"],
+        env=_subprocess_env(tmp_path),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        assert child.wait(timeout=8) == 1 and b"already open" in child.stderr.read()
+        assert not child.stdout.read()
+    assert rows("SELECT id, ended_at FROM sessions") == [(sid, None)]
+
+
 def test_live_requires_matching_locked_intact_inode(managed, capsys):
     config = load_config()
     with db.open_db(config.db_path) as conn, conn:
@@ -2328,10 +2358,19 @@ def test_live_requires_matching_locked_intact_inode(managed, capsys):
         live.write()
         assert read()["state"] == "stopping"
         with db.open_db(config.db_path) as conn, conn:
-            db.create_session(conn, 11)
+            other = db.create_session(conn, 11)
         assert cli.main(["status", "--json"]) == 0
         result = json.loads(capsys.readouterr().out)
         assert result["active_sessions"] == 2 and result["recording"]["state"] == "unknown"
+        assert result["external_active_sessions"] == 1 and not result["local_recording_allowed"]
+        second = recorder._Session(config, other, config.audio_dir, 11, expect=(store, 11))
+        with recorder.ExitStack() as second_stack:
+            recorder._Live(second, "mic", second_stack)
+            assert cli.main(["status", "--json"]) == 0
+            result = json.loads(capsys.readouterr().out)
+            assert result["recording"]["state"] == "unknown"
+            assert result["external_active_sessions"] == 0 and not result["local_recording_allowed"]
+        ingest.end(config, other, 12)
         record = path.read_bytes()
         os.pwrite(live.fd, b"bad", 0)
         assert read() is None
@@ -2340,6 +2379,11 @@ def test_live_requires_matching_locked_intact_inode(managed, capsys):
         path.chmod(0o600)
         assert read() is None
     assert path.read_bytes() == record and read() is None
+    assert cli.main(["status", "--json"]) == 0
+    stale = json.loads(capsys.readouterr().out)
+    assert stale["recording"]["state"] == "unknown"
+    assert stale["warnings"][0]["code"] == "session_unverified"
+    assert not stale["local_recording_allowed"] and stale["external_active_sessions"] == 0
 
 
 def test_managed_early_stop_with_tail_left_for_worker(managed, tmp_path):

@@ -496,6 +496,8 @@ class _Session:
     # The finalized files the last pass found in out_dir and saw registered: closing the
     # session checks that the database still lists every one (ingest.end(registered=...)).
     finalized: set[str] = field(default_factory=set)
+    # Leave an unlocked publication as evidence when the database session stays open.
+    keep_state: bool = False
 
     def begin_stop(self) -> None:
         if self.stop_deadline is None:
@@ -744,7 +746,11 @@ def _data_root(config: Config) -> Path:
 
 
 def _insert_session(
-    config: Config, lock: int, started_at: float, capture: context.Capture | None = None
+    config: Config,
+    lock: int,
+    started_at: float,
+    capture: context.Capture | None = None,
+    managed: bool = False,
 ) -> tuple[int, str | None]:
     """Insert the session row, writing its marker into the locked file before the row commits.
 
@@ -755,6 +761,12 @@ def _insert_session(
     """
     with db.open_db(config.db_path) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
+        # Another recorder may have started since the menu's last status probe.
+        if (
+            managed
+            and conn.execute("SELECT 1 FROM sessions WHERE ended_at IS NULL LIMIT 1").fetchone()
+        ):
+            raise RecorderError("a recording session is already open")
         store = db.store_id(conn)
         session_id = db.create_session(conn, started_at)
         if capture:
@@ -794,7 +806,7 @@ def _same_file(fd: int, name: str, directory: int) -> bool:
 
 
 def _create_session(
-    config: Config, capture: context.Capture | None = None
+    config: Config, capture: context.Capture | None = None, *, managed: bool = False
 ) -> tuple[int, int, float, str | None]:
     """Open a session with a newly created audio/<id>/; return (id, held lock fd, start, store).
 
@@ -820,7 +832,9 @@ def _create_session(
                 os.fsync(audio)
                 started_at = time.time()
                 session_id, store = _retry_db(
-                    lambda started_at=started_at: _insert_session(config, fd, started_at, capture),
+                    lambda started_at=started_at: _insert_session(
+                        config, fd, started_at, capture, managed
+                    ),
                     time.monotonic() + DB_RETRY_SECONDS,
                 )
                 left_open = True
@@ -1134,7 +1148,7 @@ def _recovered_end(config: Config, session_id: int, started_at: float) -> float:
     return started_at if end is None else max(started_at, end)
 
 
-# Only this advisory record is inspected by status. It never probes audio or worker locks.
+# Status locks only this advisory record, never the audio or worker locks.
 _LIVE_SIZE = 8192
 
 
@@ -1195,6 +1209,8 @@ class _Live:
         stack.callback(os.close, self.fd)
 
         def remove():
+            if session.keep_state:
+                return
             try:
                 if _same_file(self.fd, name, directory):
                     os.unlink(name, dir_fd=directory)
@@ -1255,10 +1271,13 @@ def _read_locked(directory: int, name: str) -> dict | None:
 
 
 def read_live(config: Config, store: str | None, session_id: int, started_at: float) -> dict | None:
+    """Only infer external ownership if both publication and local marker are absent."""
+    if not store:
+        return None
     try:
         with _run_dir(config, create=False) as directory:
             data = _read_locked(directory, f"{session_id}.state")
-        if not store or not isinstance(data, dict):
+        if not isinstance(data, dict):
             return None
         if (data["store_id"], data["session_id"], data["started_at"]) != (
             store,
@@ -1291,6 +1310,25 @@ def read_live(config: Config, store: str | None, session_id: int, started_at: fl
             ready_at=ready,
             is_recording=True if state == "recording" else None,
             warnings=warnings,
+        )
+    except FileNotFoundError:
+        try:
+            parts = (config.audio_dir.name, str(session_id))
+            with open_directory(_data_root(config), parts) as directory:
+                os.lstat(RECORDING_LOCK, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        else:
+            return None  # Local writer, possibly gone before publication or recovery.
+        return dict(
+            state="external",
+            source="external",
+            is_recording=True,
+            session_id=None,
+            ready_at=None,
+            warnings=[],
         )
     except (OSError, KeyError, ValueError, OverflowError, RecursionError):
         return None
@@ -1525,7 +1563,10 @@ def record(
         try:
             if config.context.enabled and options.synthetic is None:
                 control.capture = context.Capture(config, _warn)
-                session_id, lock, started_at, store = _create_session(config, control.capture)
+            if options.managed or control.capture:
+                session_id, lock, started_at, store = _create_session(
+                    config, control.capture, managed=options.managed
+                )
             else:
                 session_id, lock, started_at, store = _create_session(config)
         except (RecorderError, OSError, sqlite3.Error) as exc:
@@ -1614,6 +1655,7 @@ def _close_session(session: _Session, lock: int, *, discard_unused: bool = False
         if closed and discard_unused and not session.registered and not session.rejected:
             discarded = _discard_unused(session, lock)
     finally:
+        session.keep_state = not closed
         os.close(lock)
     if closed and not discarded:
         _info(

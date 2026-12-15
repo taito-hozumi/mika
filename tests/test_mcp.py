@@ -95,6 +95,7 @@ def test_stdio_search_read_context_pagination_and_shutdown(write_wav, tmp_path, 
                     assert notifications == ["notifications/initialized"]
                     tools = await client.list_tools()
                     assert {tool.name for tool in tools.tools} == {
+                        "list_sessions",
                         "search_recordings",
                         "read_transcript",
                         "get_context",
@@ -407,7 +408,12 @@ def test_stdio_agent_tools_redact_and_filter_disabled_sources(tmp_path):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
                     tools = await client.list_tools()
-                    expected = {"search_recordings", "read_transcript", "get_context"}
+                    expected = {
+                        "list_sessions",
+                        "search_recordings",
+                        "read_transcript",
+                        "get_context",
+                    }
                     if enabled:
                         expected.update(("search_agent_logs", "read_agent_session"))
                     assert {tool.name for tool in tools.tools} == expected
@@ -507,6 +513,35 @@ def test_stdio_search_queries_scopes_and_match_vocabulary(tmp_path):
 
                     async def call(**arguments):
                         return await client.call_tool("search_recordings", arguments)
+
+                    listed = await client.call_tool("list_sessions", {"since": 1000, "limit": 1})
+                    assert not listed.is_error and listed.content == []
+                    sessions = listed.structured_content
+                    assert sessions["truncated"] and sessions["sessions"] == [
+                        dict(
+                            session_id=second,
+                            started_at=2000,
+                            ended_at=None,
+                            recording_count=1,
+                            last_recorded_at=2060,
+                            recording_ids=[other],
+                            recording_ids_truncated=False,
+                        )
+                    ]
+                    more = await client.call_tool(
+                        "list_sessions",
+                        {"since": 1000, "limit": 1, "cursor": sessions["next_cursor"]},
+                    )
+                    assert more.structured_content["sessions"][0]["session_id"] == first
+                    assert more.structured_content["next_cursor"] is None
+                    for bad in (
+                        {"limit": True},
+                        {"until": False},
+                        {"limit": 51},
+                        {"cursor": {"offset": -1}},
+                        {"cursor": {"text_offset": 1}},
+                    ):
+                        assert (await client.call_tool("list_sessions", bad)).is_error
 
                     single = (await call(query=QUERY)).structured_content
                     assert single["no_match"] is False

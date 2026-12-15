@@ -3,10 +3,18 @@ import Foundation
 public struct Configuration: Equatable, Sendable {
   public var executable: String
   public var overrides: [String: String]
+  public var viewOnly: Bool
 
-  public init(executable: String, overrides: [String: String] = [:]) {
+  public init(executable: String, overrides: [String: String] = [:], viewOnly: Bool = false) {
     self.executable = executable
     self.overrides = overrides
+    self.viewOnly = viewOnly
+  }
+
+  public static func forcesViewOnly(_ environment: [String: String]) -> Bool {
+    guard let value = environment["MIKA_VIEW_ONLY"] else { return false }
+    return ["1", "true", "yes", "on"].contains(
+      value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
   }
 
   var environment: [String: String] {
@@ -45,7 +53,10 @@ actor ProcessRunner: Runner {
     _ config: Configuration, _ args: [String], input: Pipe? = nil,
     receive: Receive? = nil
   ) async throws -> Output {
-    guard config.executable.hasPrefix("/"),
+    let viewOnly =
+      config.viewOnly || Configuration.forcesViewOnly(ProcessInfo.processInfo.environment)
+    guard !viewOnly || args.first == "status",
+      config.executable.hasPrefix("/"),
       config.overrides.values.allSatisfy({ $0.isEmpty || $0.hasPrefix("/") })
     else { throw ProtocolError.invalid }
     let process = Process()

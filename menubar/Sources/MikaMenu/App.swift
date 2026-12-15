@@ -58,12 +58,13 @@ struct MikaMenuApp: App {
     let prefs = UserDefaults.standard
     let config = Configuration(
       executable: prefs.string(forKey: "cli") ?? "",
-      overrides: prefs.dictionary(forKey: "environment") as? [String: String] ?? [:])
+      overrides: prefs.dictionary(forKey: "environment") as? [String: String] ?? [:],
+      viewOnly: prefs.bool(forKey: "viewOnly"))
     model = MenuModel(configuration: config)
     super.init()
     model.preference = prefs.string(forKey: "microphone") ?? ""
     model.duckEnabled = prefs.bool(forKey: "invite")
-    model.hidePreview = prefs.bool(forKey: "hidePreview")
+    model.hidePreview = prefs.object(forKey: "hidePreview") as? Bool ?? true
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -103,7 +104,7 @@ extension MenuModel {
     String(format: "%02d:%02d:%02d", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)
   }
   var capturing: Bool {
-    phase == .recording || (phase == .idle && status?.recording.state == .recording)
+    phase == .recording || (phase == .idle && status?.recording.isRecording == true)
   }
   var symbol: String {
     if capturing { return "record.circle.fill" }
@@ -125,7 +126,8 @@ extension MenuModel {
       case .idle:
         if working || status.processingChunks > 0 { return "文字起こし中" }
         return status.pendingChunks > 0 ? "文字起こし待ち" : "待機中"
-      case .recording: return "外部で録音中"
+      case .external: return "外部録音中"
+      case .recording: return "別の CLI で録音中"
       case .starting: return "外部で開始中"
       case .stopping: return "外部で停止中"
       case .unknown: return "録音状態不明"

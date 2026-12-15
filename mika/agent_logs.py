@@ -73,7 +73,14 @@ _ESCAPED_NETRC_CONTINUATION = re.compile(
 )
 _LINE_END = re.compile(r"[\r\n]")
 _INDENT = re.compile(r"[^\S\r\n]*+")
-_TOKEN = re.compile(r"(?<![^\W_])(?:sk-|ghp_|github_pat_|xox[bp]-|AKIA)[A-Za-z0-9_./+=~-]{12,}")
+_WEBHOOK = re.compile(
+    r"""(?i:https://(?:ptb\.|canary\.)?discord(?:app)?\.com)/api/webhooks/[^\s"'<>]+"""
+)
+_TOKEN = re.compile(
+    r"(?<![^\W_])(?:sk-|xox[bp]-|AKIA)[A-Za-z0-9_./+=~-]{12,}"
+    r"|(?<![A-Za-z0-9])(?:(?:ghp_|github_pat_)[A-Za-z0-9_./+=~-]{12,}"
+    r"|gh[ousr]_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{20,})"
+)
 _BARE_SEPARATOR = re.compile(r"""\\"|[\s,;&"']""")
 _AUTH_SEPARATOR = re.compile(r"""\\"|[\s,;&"'<>\[\]{}]|""" + _ESCAPED_WHITESPACE_PATTERN)
 _CLI_SEPARATOR = re.compile(r"""\\"|\\(?:\r\n|[\s;&'|<>()\\])|[\s;&"'|<>()]""")
@@ -341,6 +348,7 @@ def _redact_values(text: str) -> str:
 
 def redact(text: str) -> str:
     text = _PRIVATE_KEY.sub(_REDACTED, text)
+    text = _WEBHOOK.sub(_REDACTED, text)
     text = _redact_values(text)
     return _TOKEN.sub(_REDACTED, text)
 

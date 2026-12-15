@@ -39,7 +39,9 @@ struct SettingsView: View {
       ScrollViewReader { proxy in
         ScrollView {
           VStack(spacing: 14) {
-            group("マイク入力", "mic.fill") { microphone }.id(SettingsSection.microphone)
+            if !model.viewOnly {
+              group("マイク入力", "mic.fill") { microphone }.id(SettingsSection.microphone)
+            }
             group("アプリ動作", "switch.2") { behavior }
             group("環境", "terminal") { environment }.id(SettingsSection.environment)
             group("診断", "stethoscope") { diagnostics }.id(SettingsSection.diagnostics)
@@ -122,10 +124,12 @@ struct SettingsView: View {
 
   private var behavior: some View {
     VStack(alignment: .leading, spacing: 9) {
-      setting("ひとことのお誘い（待機 60 分後）", isOn: $model.duckEnabled)
-        .control("invite", "ひとことのお誘い")
-        .onChange(of: model.duckEnabled) { _, value in prefs.set(value, forKey: "invite") }
-      Divider()
+      if !model.viewOnly {
+        setting("ひとことのお誘い（待機 60 分後）", isOn: $model.duckEnabled)
+          .control("invite", "ひとことのお誘い")
+          .onChange(of: model.duckEnabled) { _, value in prefs.set(value, forKey: "invite") }
+        Divider()
+      }
       setting(
         "ログイン時に起動",
         isOn: Binding(
@@ -197,6 +201,12 @@ struct SettingsView: View {
       }
     }
     .font(.callout).accessibilityIdentifier("mika.environment")
+    setting("閲覧専用", isOn: model.forcedViewOnly ? .constant(true) : $draft.viewOnly)
+      .toggleStyle(.switch).controlSize(.small)
+      .control("viewOnly", "閲覧専用モードを切り替える")
+      .disabled(model.forcedViewOnly || !model.canQuit || model.diagnosing)
+    Text(model.forcedViewOnly ? "MIKA_VIEW_ONLY により有効です。" : "保存すると録音操作と手動の文字起こしを無効にします。")
+      .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     if !valid && !draft.executable.isEmpty {
       Text("実行可能な CLI と、環境変数の絶対パスを確認してください。")
         .font(.caption).foregroundStyle(.orange)
@@ -205,6 +215,7 @@ struct SettingsView: View {
       guard model.canQuit, !model.diagnosing, valid else { return }
       prefs.set(draft.executable, forKey: "cli")
       prefs.set(draft.overrides, forKey: "environment")
+      prefs.set(draft.viewOnly, forKey: "viewOnly")
       model.configure(draft)
       back()
     }
@@ -236,11 +247,13 @@ struct SettingsView: View {
           horizontal: false, vertical: true)
       }
     }
-    HStack {
-      Button("診断を実行") { model.diagnose() }.control("doctor", "診断を実行")
-        .disabled(model.diagnosing || model.configuration.executable.isEmpty)
-      if model.diagnosing { ProgressView().controlSize(.small) }
-      Text("mika doctor").font(.caption.monospaced()).foregroundStyle(.secondary)
+    if !model.viewOnly {
+      HStack {
+        Button("診断を実行") { model.diagnose() }.control("doctor", "診断を実行")
+          .disabled(model.diagnosing || model.configuration.executable.isEmpty)
+        if model.diagnosing { ProgressView().controlSize(.small) }
+        Text("mika doctor").font(.caption.monospaced()).foregroundStyle(.secondary)
+      }
     }
     if let result = model.diagnostics {
       Text("保存済みの設定での診断結果").font(.caption)

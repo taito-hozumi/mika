@@ -8,7 +8,7 @@ struct Panel: View {
   let model: MenuModel
   let login: Login
   @State private var settings: SettingsSection?
-  @State private var expanded = false
+  private var expanded: Bool { model.previewExpanded }
   @State private var meetingPrompt = false
   @AppStorage("meetingConfirmed") private var confirmed = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -32,16 +32,12 @@ struct Panel: View {
       login.refresh()
       model.panel(true)
     }
-    .onDisappear {
-      expanded = false
-      model.panel(false)
-    }
-    .onChange(of: model.hidePreview) { _, _ in expanded = false }
+    .onDisappear { model.panel(false) }
     .alert("マイクと Mac の音を録音しますか？", isPresented: $meetingPrompt) {
       Button("録音開始") {
         confirmed = true
         model.start()
-      }.control("meeting.confirm", "マイクと Mac の音の録音を開始")
+      }.disabled(!model.canStart).control("meeting.confirm", "マイクと Mac の音の録音を開始")
       Button("キャンセル", role: .cancel) {}.control("meeting.cancel", "録音を取り消す")
     } message: {
       Text("マイクと Mac の再生音を別々に保存します。同席者の同意を得てから開始してください。")
@@ -49,7 +45,7 @@ struct Panel: View {
   }
 
   private func open(_ section: SettingsSection) {
-    expanded = false
+    model.setPreviewExpanded(false)
     withAnimation(animation) { settings = section }
   }
 
@@ -60,8 +56,10 @@ struct Panel: View {
       } setup: {
         open(.environment)
       }
-      if model.invited { invitation }
-      SourceCards(model: model)
+      if model.invited && model.canStart { invitation }
+      if !model.viewOnly && model.status?.recording.state != .external {
+        SourceCards(model: model)
+      }
       if unconfigured {
         Text("セットアップ済みの .venv/bin/mika を選択してください。")
           .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -81,7 +79,12 @@ struct Panel: View {
           .buttonStyle(.plain).control("notice", notice + "、診断を開く")
         }
         VStack(spacing: 0) {
-          statusRow
+          if !model.viewOnly && model.status?.recording.state != .external {
+            inputRow
+          }
+          if let status = model.status, status.setup == .ready {
+            queueRow(status)
+          }
           if !model.hidePreview, let status = model.status, status.setup == .ready {
             Divider()
             recent(status)
@@ -118,7 +121,7 @@ struct Panel: View {
     .padding(11).background(.indigo.opacity(0.1), in: .rect(cornerRadius: 12))
   }
 
-  private var statusRow: some View {
+  private var inputRow: some View {
     HStack(spacing: 5) {
       let missing = model.preferredMicUnavailable
       let mic = missing ? "指定マイク未接続" : (model.devices?.mic?.name ?? "マイク候補なし")
@@ -136,52 +139,55 @@ struct Panel: View {
         }.contentShape(Rectangle())
       }
       .buttonStyle(.plain).help(detail).control("input", "マイク入力、" + detail)
-      if let status = model.status {
-        let counts =
-          "待ち \(status.pendingChunks) 件、処理中 \(status.processingChunks) 件、失敗 \(status.failedChunks) 件"
-        if status.pendingChunks > 0 || status.processingChunks > 0 || status.failedChunks > 0 {
-          Button {
-            open(.diagnostics)
-          } label: {
-            let compact =
-              status.pendingChunks > 0 && status.processingChunks > 0 && status.failedChunks > 0
-            HStack(spacing: 3) {
-              badge("待ち", status.pendingChunks, .secondary, compact ? "clock" : nil)
-              badge("処理中", status.processingChunks, .mikaAccent, compact ? "waveform" : nil)
-              badge(
-                "失敗", status.failedChunks, .red, compact ? "exclamationmark.triangle.fill" : nil)
-            }
-          }
-          .fixedSize().buttonStyle(.plain).control("queue", counts + "、診断を開く").help(counts)
-        }
-        if status.pendingChunks > 0 {
-          Button("文字起こし") { model.processQueue() }
-            .controlSize(.mini).fixedSize().disabled(!model.canStart)
-            .control("worker", "全録音の未処理分を文字起こし").help("全録音の未処理分を文字起こし")
-        }
+      if (model.status?.pendingChunks ?? 0) > 0 {
+        Button("文字起こし") { model.processQueue() }
+          .controlSize(.mini).fixedSize().disabled(!model.canStart)
+          .control("worker", "全録音の未処理分を文字起こし").help("全録音の未処理分を文字起こし")
       }
     }
     .font(.callout).foregroundStyle(.secondary).frame(height: 35)
   }
 
-  @ViewBuilder private func badge(_ name: String, _ count: Int, _ color: Color, _ icon: String?)
-    -> some View
-  {
-    if count > 0 {
-      HStack(spacing: 1) {
-        if let icon { Image(systemName: icon) } else { Text(name) }
-        Text(count > 99 ? "99+" : "\(count)")
+  private func queueRow(_ status: Status) -> some View {
+    let counts =
+      "待ち \(status.pendingChunks) 件、処理中 \(status.processingChunks) 件、失敗 \(status.failedChunks) 件"
+    return VStack(alignment: .leading, spacing: 7) {
+      Button {
+        open(.diagnostics)
+      } label: {
+        HStack(spacing: 6) {
+          badge("待ち", status.pendingChunks, .secondary)
+          badge("処理中", status.processingChunks, .mikaAccent)
+          badge("失敗", status.failedChunks, .red)
+          Spacer(minLength: 0)
+          Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+        }.contentShape(Rectangle())
       }
-      .font(.system(size: 10, weight: .medium)).monospacedDigit()
-      .foregroundStyle(color).padding(.horizontal, 4).padding(.vertical, 3)
-      .background(color.opacity(0.11), in: .rect(cornerRadius: 5))
-    }
+      .buttonStyle(.plain).control("queue", counts + "、診断を開く").help(counts)
+      HStack {
+        if let days = status.audioRetentionDays {
+          Text(days == 0 ? "原音の自動削除なし" : "原音保持 \(days)日")
+        }
+        Spacer()
+        if let count = status.externalActiveSessions, count > 0 {
+          Text("外部録音 \(count)件")
+        }
+      }.font(.caption).foregroundStyle(.secondary)
+    }.padding(.vertical, 9)
+  }
+
+  private func badge(_ name: String, _ count: Int, _ color: Color) -> some View {
+    let tint = count == 0 ? Color.secondary : color
+    return Text("\(name) \(count > 999 ? "999+" : String(count))")
+      .font(.system(size: 11, weight: .medium)).monospacedDigit()
+      .foregroundStyle(tint).padding(.horizontal, 6).padding(.vertical, 4)
+      .background(tint.opacity(0.11), in: .rect(cornerRadius: 5))
   }
 
   private func recent(_ status: Status) -> some View {
     VStack(spacing: 0) {
       Button {
-        withAnimation(animation) { expanded.toggle() }
+        withAnimation(animation) { model.setPreviewExpanded(!expanded) }
       } label: {
         HStack(spacing: 6) {
           Image(systemName: "text.alignleft").foregroundStyle(.secondary).frame(width: 15)

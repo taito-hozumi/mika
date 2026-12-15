@@ -7,7 +7,7 @@ from stat import S_IMODE
 
 import pytest
 
-from mika import cli, db, onnx_backend, vector_snapshot
+from mika import cli, db, ingest, onnx_backend, vector_snapshot
 from mika.config import Config, ConfigError, load_config
 from mika.embeddings import EmbeddingError
 
@@ -772,6 +772,8 @@ def test_json_missing_and_empty(capsys, tmp_path):
     missing = snapshot(capsys)
     assert missing["setup"] == "missing" and missing["schema_version"] == 1
     assert missing["recording"]["state"] == "unknown"
+    assert missing["external_active_sessions"] == 0 and not missing["local_recording_allowed"]
+    assert missing["last_audio_at"] is None
     assert missing["devices"] is None and not missing["recent_segments"]
     assert not list(tmp_path.iterdir())
     with db.open_db(load_config().db_path):
@@ -779,6 +781,8 @@ def test_json_missing_and_empty(capsys, tmp_path):
     ready = snapshot(capsys)
     assert ready["setup"] == "ready" and ready["recording"]["is_recording"] is False
     assert not ready["warnings"] and ready["transcribe"]
+    assert ready["local_recording_allowed"] and ready["last_audio_at"] is None
+    assert ready["audio_retention_days"] == load_config().audio_retention_days
     assert ready["config_dir"] == str(load_config().config_path.parent)
 
 
@@ -794,8 +798,9 @@ def test_json_snapshot_order_counts_and_no_recovery(capsys):
             db.add_segment(conn, chunk, 2, 3, f"合成\nhello {index}")
     result = snapshot(capsys)
     assert result["active_sessions"] == 1
-    assert result["recording"]["state"] == "unknown"
-    assert result["warnings"][0]["code"] == "session_unverified"
+    assert result["recording"]["state"] == "external" and not result["warnings"]
+    assert result["external_active_sessions"] == 1 and not result["local_recording_allowed"]
+    assert result["last_audio_at"] == 42
     assert result["pending_chunks"] == result["processing_chunks"] == result["failed_chunks"] == 1
     assert result["recent_segments"] == [
         dict(id=i + 1, recording_id=recording, absolute_start=14, text=f"合成\nhello {i}")
@@ -805,6 +810,39 @@ def test_json_snapshot_order_counts_and_no_recovery(capsys):
     hidden = snapshot(capsys, "--recent", "0")
     assert hidden["recent_segments"] == [] and "hello" not in str(hidden)
     assert hidden["active_sessions"] == 1 and not (config.data_dir / "run").exists()
+
+
+def test_external_sessions_and_unverified_publications(capsys, monkeypatch):
+    monkeypatch.setenv("MIKA_AUDIO_RETENTION_DAYS", "10")
+    config = load_config()
+    first = ingest.start(config, 10)
+    second = ingest.start(config, 20)
+    with db.open_db(config.db_path) as conn, conn:
+        db.add_recording(conn, first, "first.wav", 10, 30.5, "mic")
+        db.add_recording(conn, second, "second.wav", 20, 1, "system")
+    status = snapshot(capsys)
+    assert status["recording"] == dict(
+        state="external", source="external", is_recording=True, session_id=None, ready_at=None
+    )
+    assert status["external_active_sessions"] == 2 and not status["local_recording_allowed"]
+    assert status["last_audio_at"] == 40.5 and status["audio_retention_days"] == 10
+    run = config.data_dir / "run"
+    run.mkdir(mode=0o700)
+    path = run / f"{first}.state"
+    path.write_bytes(b"invalid")
+    for remaining in (1, 0):
+        status = snapshot(capsys)
+        assert status["recording"]["state"] == "unknown"
+        assert status["warnings"][0]["code"] == "session_unverified"
+        assert status["external_active_sessions"] == remaining
+        assert not status["local_recording_allowed"]
+        if remaining:
+            ingest.end(config, second, 21)
+    path.unlink()
+    path.symlink_to("missing")
+    assert snapshot(capsys)["recording"]["state"] == "unknown"
+    ingest.end(config, first, 41)
+    assert snapshot(capsys)["local_recording_allowed"]
 
 
 @pytest.mark.parametrize(

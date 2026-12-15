@@ -17,6 +17,44 @@ SEMANTIC = "紺色の手帳を開く"
 BOTH = "青いノートを開く"
 
 
+def test_list_sessions_time_ties_bounded_ids_and_empty_sessions(tmp_path):
+    path = tmp_path / "store"
+    with db.open_db(path) as conn, conn:
+        old = db.create_session(conn, 1)
+        full = db.create_session(conn, 10)
+        empty = db.create_session(conn, 10)
+        ids = [
+            db.add_recording(conn, full, f"{i}.wav", 10 + i, 100 if i == 0 else 1, "mic")
+            for i in range(21)
+        ]
+        db.end_session(conn, full, 111)
+    before = path.read_bytes()
+    with TranscriptSearch(path, "") as reader:
+        page = reader.list_sessions(10, 10, limit=1)
+        assert page.sessions == [search.SessionSummary(empty, 10, None, 0, None, [], False)]
+        assert page.truncated and page.next_cursor == search.Cursor(1)
+        last = reader.list_sessions(10, 10, limit=1, cursor=page.next_cursor)
+        assert last.sessions == [search.SessionSummary(full, 10, 111, 21, 110, ids[:0:-1], True)]
+        assert not last.truncated and last.next_cursor is None
+        assert reader.list_sessions(until=1).sessions[0].session_id == old
+        assert reader.list_sessions(since=11) == search.SessionPage([])
+        assert reader.list_sessions(cursor=search.Cursor(100)) == search.SessionPage([])
+        for args in (
+            dict(since=float("nan")),
+            dict(since=10**400),
+            dict(until=float("inf")),
+            dict(limit=True),
+            dict(limit=0),
+            dict(limit=51),
+            dict(cursor=search.Cursor(text_offset=1)),
+            dict(cursor=search.Cursor(True)),
+            dict(cursor=-1),
+        ):
+            with pytest.raises(ValueError):
+                reader.list_sessions(**args)
+    assert path.read_bytes() == before
+
+
 class FixedEmbedder:
     def __init__(self, model):
         self.model = model

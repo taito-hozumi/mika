@@ -71,12 +71,16 @@ def mcp(config: Config, client: str):
     return shlex.join([*prefix, "--", *command])
 
 
-def app_hint(config: Config) -> tuple[Snapshot, bytes]:
-    script = cli_path()
+def app_hint(
+    config: Config, *, script: Path | None = None, view_only: bool = False
+) -> tuple[Snapshot, bytes]:
+    script = script or cli_path()
     if not script:
         raise ValueError(
             "Run init via this environment's mika executable to suggest it to Mika.app"
         )
+    if not script.is_absolute() or not script.is_file() or not os.access(script, os.X_OK):
+        raise ValueError("Expected an absolute path to an executable CLI")
     env = _paths(config)
     if home := os.getenv("MIKA_HOME"):
         env["MIKA_HOME"] = str(_path(home, Path.home()).absolute())
@@ -84,9 +88,11 @@ def app_hint(config: Config) -> tuple[Snapshot, bytes]:
         env["MIKA_RECORDER"] = config.record.helper_path
     path = Path.home() / "Library/Application Support/Mika/cli.json"
     reject_links(path)
-    if path in (config.config_path, config.db_path):
+    if path.resolve() in (config.config_path.resolve(), config.db_path.resolve(), script.resolve()):
         raise ValueError("Mika.app suggestion conflicts with storage")
     data = {"cli": str(script), "environment": env}
+    if view_only:
+        data["view_only"] = True
     return Snapshot.read(path), (json.dumps(data, ensure_ascii=False) + "\n").encode()
 
 

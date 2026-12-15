@@ -46,6 +46,8 @@ def arguments(parser: argparse.ArgumentParser):
         ("offline", "forbid model downloads"),
         ("disable-vad", "transcribe all audio without voice detection"),
         ("write-cli", "suggest this CLI to Mika.app (does not enable it)"),
+        ("write-cli-only", "write only the Mika.app suggestion, without setup or recovery"),
+        ("view-only", "suggest monitoring only (with --write-cli-only)"),
         ("json", "emit one JSON result"),
     ):
         parser.add_argument("--" + flag, action="store_true", help=description)
@@ -59,6 +61,7 @@ def arguments(parser: argparse.ArgumentParser):
             "--" + flag, action="append", default=[], metavar=metavar, help=description
         )
     parser.add_argument("--config-sha256", help="pin existing TOML bytes from --plan")
+    parser.add_argument("--cli-path", type=Path, help="absolute CLI path for --write-cli-only")
     parser.add_argument("--helper", help="absolute path to an installed recording helper")
     parser.add_argument("--build-recorder", metavar="/PATH", help="build this checkout's recorder")
     parser.add_argument(
@@ -412,6 +415,20 @@ def _summary(result):
 def _run(args, result):
     from mika import cli
 
+    if args.write_cli_only:
+        if any(
+            v not in (False, None, [])
+            for k, v in vars(args).items()
+            if k not in ("command", "write_cli_only", "cli_path", "view_only", "json")
+        ):
+            raise UsageError("--write-cli-only is a standalone operation")
+        result["stage"] = "Mika.app suggestion"
+        hint = integrations.app_hint(load_config(), script=args.cli_path, view_only=args.view_only)
+        integrations.write_hint(*hint)
+        result.update(stage="complete", cli_json=str(hint[0].path))
+        return result
+    if args.cli_path or args.view_only:
+        raise UsageError("--cli-path and --view-only require --write-cli-only")
     if args.print_mcp:
         if any(
             v not in (False, None, [])

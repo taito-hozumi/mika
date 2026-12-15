@@ -327,6 +327,43 @@ def test_bounded_reader_and_busy_db(tmp_path):
         assert ranges(conn) == [(100, 100), (102, 102)]
 
 
+@pytest.mark.parametrize("attached", [True, False])
+def test_periodic_busy_rechecks_and_breaks_interval(monkeypatch, attached):
+    capture = context.Capture(load_config(), pytest.fail)
+    path = capture.db_path
+    with db.open_db(path) as conn:
+        session = new_session(conn)
+        capture.session = replace(session, database=(path, path.stat())) if attached else session
+        now = 0.0
+        monkeypatch.setattr(context, "time", SimpleNamespace(monotonic=lambda: now))
+        checks = []
+        check = capture._check
+
+        def busy_once():
+            checks.append(now)
+            if len(checks) == 1:
+                exc = sqlite3.OperationalError("database is locked")
+                exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise exc
+            check()
+
+        def samples():
+            nonlocal now
+            now = 0.2 if attached else 5.0
+            yield event(run=capture.run), 0, False, 100
+            now += 0.2
+            yield event(run=capture.run, seq=2, at=101), 1, False, 101
+            capture.stop()
+            yield None, 0, False, 0
+
+        monkeypatch.setattr(capture, "_check", busy_once)
+        monkeypatch.setattr(capture, "_send", Mock())
+        monkeypatch.setattr(capture.pending, "get", Mock(side_effect=samples()))
+        capture._consume(None)
+        assert checks == ([0.2, 0.4] if attached else [5.0, 5.2])
+        assert ranges(conn) == [(100, 100), (101, 101)]
+
+
 @pytest.mark.parametrize(
     "mode", ["off", "synthetic", "reported_synthetic", "missing", "broken", "crash", "hang", "ok"]
 )
@@ -714,6 +751,159 @@ def test_large_settings_survive_short_pipe_writes(monkeypatch):
 
 
 MCP = replace(TITLES, mcp_enabled=True, mcp_titles=True)
+
+
+def test_attach_requires_matching_open_session_and_generation(monkeypatch):
+    config = replace(load_config(), context=TITLES)
+    sid = ingest.start(config, 100)
+    with db.open_db(config.db_path) as conn:
+        store = db.store_id(conn)
+        context.clear_context(conn, all=True)
+    monkeypatch.setattr(context.Capture, "start", lambda _: pytest.fail("invalid attachment"))
+    args = dict(
+        db_path=config.db_path,
+        store_id=store,
+        session_id=sid,
+        expected_started_at=100,
+        config=config,
+    )
+    for change in (
+        dict(store_id="other"),
+        dict(session_id=999),
+        dict(expected_started_at=99),
+        dict(expected_clear_generation=0),
+    ):
+        with pytest.raises(context.StaleSession):
+            context.attach_session_capture(**(args | change))
+    for change in (
+        dict(config=load_config()),
+        dict(session_id=True),
+        dict(expected_started_at=float("nan")),
+        dict(expected_clear_generation=True),
+        dict(store_id=""),
+    ):
+        with pytest.raises(ValueError):
+            context.attach_session_capture(**(args | change))
+    ingest.end(config, sid, 110)
+    with pytest.raises(context.StaleSession):
+        context.attach_session_capture(**args)
+
+
+@pytest.mark.parametrize("action", ["end", "clear", "replace", "stop"])
+def test_attach_names_only_and_stops_even_without_more_samples(tmp_path, action):
+    helper = tmp_path / "observer"
+    stopped = tmp_path / "stopped"
+    helper.write_text(f"""#!{sys.executable}
+import json, sys, time
+from pathlib import Path
+settings = json.loads(sys.stdin.readline())
+assert not settings["titles_enabled"] and not settings["title_allow_bundle_ids"]
+data = json.loads({event()!r})
+data.update(run=settings["run"], at=time.time())
+data["front"]["title"] = "Not allowed"
+print(json.dumps(data), flush=True)
+del data["front"]["title"]
+data.update(seq=2, at=time.time())
+print(json.dumps(data), flush=True)
+for line in sys.stdin:
+    if line.strip() == "stop":
+        Path({str(stopped)!r}).touch()
+        break
+""")
+    helper.chmod(0o700)
+    config = replace(load_config(), context=replace(TITLES, helper_path=str(helper)))
+    start = time.time() - 5
+    sid = ingest.start(config, start)
+    with db.open_db(config.db_path) as conn:
+        store = db.store_id(conn)
+    with context.attach_session_capture(
+        config.db_path,
+        store,
+        sid,
+        expected_started_at=start,
+        config=config,
+        expected_clear_generation=0,
+    ) as capture:
+        deadline = time.monotonic() + 3
+        with db.open_db(config.db_path, read_only=True) as conn:
+            while not ranges(conn) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            rows = conn.execute("SELECT session_id, payload FROM screen_context").fetchall()
+            assert len(rows) == 1 and rows[0][0] == sid and "title" not in rows[0][1]
+        if action == "clear":
+            with db.open_db(config.db_path) as conn:
+                context.clear_context(conn, all=True)
+        elif action == "end":
+            ingest.end(config, sid, time.time())
+        elif action == "replace":
+            # The replacement has the same store ID, session and epoch.
+            other = tmp_path / "backup"
+            with (
+                db.open_db(config.db_path, read_only=True) as conn,
+                closing(sqlite3.connect(other)) as copy,
+            ):
+                conn.backup(copy)
+            other.replace(config.db_path)
+        else:
+            capture.stop()
+        assert capture.closed.wait(1.5)
+    assert stopped.exists()
+    with db.open_db(config.db_path, read_only=True) as conn:
+        assert len(ranges(conn)) == int(action in ("replace", "stop"))
+
+
+def test_public_context_reloads_permissions_and_pins_store():
+    config = load_config()
+    config.config_path.parent.mkdir(parents=True)
+    settings = (
+        "[context]\nenabled=true\nmcp_enabled=true\ntitles_enabled=true\n"
+        'title_allow_bundle_ids=["org.editor"]\nmcp_titles=true\n'
+    )
+    config.config_path.write_text(settings)
+    config = load_config()
+    with db.open_db(config.db_path) as conn, conn:
+        session = new_session(conn)
+        sid = session.session_id
+        rid = db.add_recording(conn, sid, "test.wav", 100, 10, "mic")
+        data = json.loads(event())
+        data["screens"][0]["apps"][0]["title"] = "Demo"
+        for index in range(4):
+            conn.execute(
+                "INSERT INTO screen_context(session_id,first_seen,last_seen,payload) "
+                "VALUES(?,?,?,?)",
+                (sid, 100 + index, 100 + index, json.dumps(data)),
+            )
+
+    def read(store=session.store_id, **kwargs):
+        return context.read_screen_context(config.db_path, store, config, rid, 1, **kwargs)
+
+    assert read()["items"] == []
+    ingest.end(config, sid, 110)
+    before = config.db_path.read_bytes()
+    page = read()
+    assert len(page["items"]) == 3 and page["truncated"] and "Demo" not in str(page)
+    assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) <= 2048
+    assert len(read(radius=0)["items"]) == 1
+    assert "Demo" in str(read(include_titles=True))
+    restricted = replace(config, context=replace(config.context, mcp_titles=False))
+    no_titles = context.read_screen_context(
+        config.db_path, session.store_id, restricted, rid, 1, include_titles=True
+    )
+    assert "Demo" not in str(no_titles)
+    with pytest.raises(context.StaleSession):
+        read("other")
+    with pytest.raises(ValueError):
+        read(radius=61)
+    config.config_path.write_text(settings.replace("mcp_titles=true", "mcp_titles=false"))
+    assert "Demo" not in str(read(include_titles=True))
+    for key in ("enabled", "mcp_enabled"):
+        config.config_path.write_text(settings.replace(f"\n{key}=true", f"\n{key}=false"))
+        with pytest.raises(ValueError):
+            read()
+    config.config_path.unlink()
+    with pytest.raises(ValueError):
+        read()
+    assert config.db_path.read_bytes() == before
 
 
 @pytest.fixture

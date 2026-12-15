@@ -19,6 +19,14 @@ private let external =
     of: "\"idle\",\"is_recording\":false,\"source\":null,\"session_id\":null,\"ready_at\":null",
     with:
       "\"recording\",\"is_recording\":true,\"source\":\"both\",\"session_id\":2,\"ready_at\":4.5")
+private let ingested = """
+  {"schema_version":1,"setup":"ready","config_dir":"/tmp/demo","transcribe":true,
+   "active_sessions":2,"external_active_sessions":2,"local_recording_allowed":false,
+   "last_audio_at":1234.5,"audio_retention_days":10,
+   "recording":{"state":"external","is_recording":true,"source":"external","session_id":null,"ready_at":null},
+   "pending_chunks":2,"processing_chunks":1,"failed_chunks":0,
+   "recent_segments":[],"devices":null,"warnings":[]}
+  """
 private let started = """
   {"v":1,"event":"starting","session_id":1,"source":"mic"}
   {"v":1,"event":"ready","session_id":1,"source":"mic","ready_at":12}
@@ -76,6 +84,70 @@ private let fallback =
 }
 
 @Suite @MainActor struct MenuTests {
+  @Test func externalStatusAndLegacyFallback() throws {
+    let old = try Status.parse(Data(idle.utf8))
+    #expect(old.permitsStart && old.lastAudioAt == nil && old.audioRetentionDays == nil)
+    let status = try Status.parse(Data(ingested.utf8))
+    #expect(status.recording.state == .external && status.recording.source == .external)
+    #expect(!status.permitsStart && status.localRecordingAllowed == false)
+    #expect(status.externalActiveSessions == 2 && status.audioRetentionDays == 10)
+    #expect(status.lastAudioAt == 1234.5)
+    for bad in [
+      ingested.replacingOccurrences(of: "sessions\":2,\"local", with: "sessions\":1,\"local"),
+      ingested.replacingOccurrences(of: "allowed\":false", with: "allowed\":true"),
+      ingested.replacingOccurrences(of: "days\":10", with: "days\":-1"),
+      ingested.replacingOccurrences(of: "source\":\"external\"", with: "source\":\"mic\""),
+      ingested.replacingOccurrences(of: "1234.5", with: "\"yesterday\""),
+    ] {
+      #expect(throws: (any Error).self) { try Status.parse(Data(bad.utf8)) }
+    }
+  }
+
+  @Test func blockedPermissionAtPreflightAndExternalCannotLaunch() async throws {
+    let denied = idle.replacingOccurrences(
+      of: "\"future\":true", with: "\"local_recording_allowed\":false")
+    for blocked in [ingested, denied] {
+      let f = Fake()
+      try await f.open()
+      #expect(f.model.canStart)
+      f.reply = blocked
+      f.model.start()
+      try await wait { f.model.phase == .idle }
+      #expect(f.model.status != nil && !f.model.canStart && !f.model.canStop)
+      f.model.start()
+      f.model.processQueue()
+      f.model.stop()
+      #expect(f.model.canQuit && f.calls.allSatisfy { $0.first == "status" })
+    }
+  }
+
+  @Test func viewOnlyAllowsOnlyStatusAndNoDeviceProbes() async throws {
+    #expect(Configuration.forcesViewOnly(["MIKA_VIEW_ONLY": "1"]))
+    #expect(Configuration.forcesViewOnly(["MIKA_VIEW_ONLY": "True"]))
+    #expect(!Configuration.forcesViewOnly(["MIKA_VIEW_ONLY": "0"]))
+    for forced in [false, true] {
+      let f = Fake()
+      f.reply = idle.replacingOccurrences(of: "\"pending_chunks\":0", with: "\"pending_chunks\":1")
+      let cfg = Configuration(executable: "/tmp/fake", viewOnly: !forced)
+      let m = MenuModel(configuration: cfg, runner: f, forcedViewOnly: forced, now: { f.time })
+      m.panel(true)
+      try await wait { m.status != nil }
+      #expect(m.viewOnly && !m.canStart && !m.canStop && m.canQuit)
+      m.start()
+      m.stop()
+      m.processQueue()
+      m.diagnose()
+      m.panel(false)
+      f.time = 15
+      m.tick()
+      try await wait { f.calls.count == 2 }
+      #expect(f.calls.allSatisfy { $0 == ["status", "--json", "--recent", "0"] })
+      m.configure(.init(executable: "/tmp/fake"))
+      try await wait { m.status != nil }
+      #expect(m.viewOnly == forced && m.canStart != forced)
+    }
+  }
+
   @Test func schemaAndSplitLines() throws {
     #expect(try Status.parse(Data(idle.utf8)).devices?.inputs.first?.uid == "a")
     for bad in [
@@ -150,6 +222,8 @@ private let fallback =
     f.model.panel(false)
     #expect(f.model.status?.recentSegments.isEmpty == true)
     f.model.panel(true)
+    f.model.hidePreview = false
+    f.model.setPreviewExpanded(true)
     try await wait { f.model.status?.recentSegments.count == 1 }
     #expect(f.commands.isEmpty)
   }
@@ -248,19 +322,26 @@ private let fallback =
     let f = Fake()
     f.reply = idle.replacingOccurrences(of: "\"pending_chunks\":0", with: "\"pending_chunks\":1")
     try await f.open()
-    #expect(f.calls == [["status", "--json", "--recent", "5", "--devices"]])
+    #expect(f.calls == [["status", "--json", "--recent", "0", "--devices"]])
+    #expect(f.model.hidePreview && f.model.status?.recentSegments.isEmpty == true)
+    f.model.setPreviewExpanded(true)
+    #expect(!f.model.previewExpanded)
+    f.model.hidePreview = false
     f.time = 3
     f.model.tick()
     try await wait { f.calls.count == 2 }
+    #expect(f.calls.last == ["status", "--json", "--recent", "0"])
+    f.model.setPreviewExpanded(true)
+    try await wait { f.model.status?.recentSegments.count == 1 }
     #expect(f.calls.last == ["status", "--json", "--recent", "5"])
     f.model.panel(false)
     #expect(f.model.status?.recentSegments.isEmpty == true)
     f.time += 14
     f.model.tick()
-    #expect(f.calls.count == 2)
+    #expect(f.calls.count == 3)
     f.time += 1
     f.model.tick()
-    try await wait { f.calls.count == 3 }
+    try await wait { f.calls.count == 4 }
     #expect(f.calls.last == ["status", "--json", "--recent", "0"])
     #expect(f.model.status?.recentSegments.isEmpty == true)
   }
@@ -269,18 +350,22 @@ private let fallback =
     let f = Fake()
     try await f.open()
     let m = f.model
-    #expect(m.status?.recentSegments.count == 1)
+    m.hidePreview = false
+    m.setPreviewExpanded(true)
+    try await wait { m.status?.recentSegments.count == 1 }
     f.delay = true
     m.refresh()
     try await wait { f.blocked != nil }
     m.hidePreview = true
+    m.refresh()
     #expect(m.status?.recentSegments.isEmpty == true)
     f.delay = false
     f.blocked?.resume()
-    try await wait { f.calls.count == 3 }
+    try await wait { f.calls.count == 4 }
     #expect(f.calls.last == ["status", "--json", "--recent", "0"])
     #expect(m.status?.recentSegments.isEmpty == true)
     m.hidePreview = false
+    m.setPreviewExpanded(true)
     try await wait { m.status?.recentSegments.count == 1 }
     #expect(f.calls.last == ["status", "--json", "--recent", "5"])
   }
@@ -313,6 +398,27 @@ private let fallback =
     try await f.finish()
     #expect(f.model.message == nil && f.model.canQuit)
   }
+}
+
+// Tests running real subprocesses share the parent environment.
+@Suite(.serialized) @MainActor struct ProcessRunnerTests {
+  @Test func environmentForcesViewOnlyAtLaunch() async throws {
+    let previous = ProcessInfo.processInfo.environment["MIKA_VIEW_ONLY"]
+    defer {
+      if let previous { setenv("MIKA_VIEW_ONLY", previous, 1) }
+      else { unsetenv("MIKA_VIEW_ONLY") }
+    }
+    let runner = ProcessRunner()
+    let config = Configuration(executable: "/usr/bin/true", viewOnly: false)
+    try #require(setenv("MIKA_VIEW_ONLY", "1", 1) == 0)
+    for command in ["record", "stop", "worker", "doctor"] {
+      await #expect(throws: ProtocolError.invalid) {
+        try await runner.run(config, [command])
+      }
+    }
+    let status = try await runner.run(config, ["status", "--json"])
+    #expect(status.code == 0)
+  }
 
   @Test func drainsLargeStderrWhileWaitingForEOF() async throws {
     let runner = ProcessRunner()
@@ -341,13 +447,16 @@ private let fallback =
   let tool = home.appendingPathComponent(".local/bin/mika")
   let manifest = home.appendingPathComponent("checkout/menubar/Package.swift")
   for path in [file, hint, checkout, tool, manifest] {
-    try fm.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
+    try fm.createDirectory(
+      at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
       attributes: [.posixPermissions: 0o700])
     try Data().write(to: path)
     try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
   }
-  func write(_ environment: [String: String], mode: Int = 0o600) throws {
-    try JSONSerialization.data(withJSONObject: ["cli": hint.path, "environment": environment])
+  func write(_ environment: [String: String], mode: Int = 0o600, viewOnly: Bool? = nil) throws {
+    var suggestion: [String: Any] = ["cli": hint.path, "environment": environment]
+    if let viewOnly { suggestion["view_only"] = viewOnly }
+    try JSONSerialization.data(withJSONObject: suggestion)
       .write(to: file)
     try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path)
   }
@@ -361,6 +470,10 @@ private let fallback =
   #expect(list.map(\.executable) == [hint.path, checkout.path, tool.path])
   let first = try #require(list.first)
   #expect(first.overrides == overrides)
+  #expect(!first.viewOnly)
+  try write(overrides, viewOnly: true)
+  let monitor = try #require(empty.candidates(home: home, app: app).first)
+  #expect(monitor.viewOnly && monitor.overrides == overrides)
   #expect(first.environment["HF_HUB_OFFLINE"] == "1")
   #expect(first.environment["HF_HUB_DISABLE_TELEMETRY"] == "1")
   #expect(Configuration(executable: "/missing").candidates(home: home, app: app).isEmpty)
@@ -373,6 +486,9 @@ private let fallback =
   for _ in 0..<100 where fake.calls.isEmpty { await Task.yield() }
   #expect(fake.calls.first?.contains("--devices") == true)
   #expect(fake.calls.first?.first == "status")
+  model.configure(monitor)
+  try await wait { model.status != nil }
+  #expect(model.viewOnly && !model.canStart && fake.calls.last?.contains("--devices") == false)
   try write(["DYLD_INSERT_LIBRARIES": "/invalid"])
   #expect(empty.candidates(home: home, app: app).first?.executable == checkout.path)
   try write(["MIKA_CONFIG": "relative"])

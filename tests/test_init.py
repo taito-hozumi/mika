@@ -254,6 +254,40 @@ def test_mcp_and_cli_suggestion(monkeypatch, tmp_path, capsys):
     assert fallback["command"] == sys.executable and fallback["args"] == ["-m", "mika", "mcp"]
 
 
+def test_write_cli_only_never_opens_storage_or_runs_setup(tmp_path, capsys, monkeypatch):
+    script = tmp_path / "example cli"
+    script.touch(mode=0o700)
+    config = load_config()
+    monkeypatch.setattr(sqlite3, "connect", forbidden)
+    monkeypatch.setattr(cli, "initialize_storage", forbidden)
+    monkeypatch.setattr(recorder, "recover_sessions", forbidden)
+    args = ["--write-cli-only", "--cli-path", str(script), "--view-only"]
+    for extra in (["--apply"], ["--plan"], ["--write-cli"], ["--print-mcp", "codex"]):
+        run(capsys, *args, *extra, code=2)
+    run(capsys, "--view-only", code=2)
+    run(capsys, "--write-cli-only", "--cli-path", "relative", code=1)
+    assert not Path.home().exists()
+    hint = Path(run(capsys, *args)["cli_json"])
+    assert hint == Path.home() / "Library/Application Support/Mika/cli.json"
+    assert json.loads(hint.read_bytes()) == dict(
+        cli=str(script),
+        view_only=True,
+        environment={k: os.environ[k] for k in ("MIKA_HOME", "MIKA_CONFIG", "MIKA_DATA_DIR")},
+    )
+    assert not config.config_path.exists() and not config.data_dir.exists()
+    config.config_path.parent.mkdir()
+    config.config_path.write_bytes(b"audio_retention_days = 10\n")
+    config.data_dir.mkdir()
+    config.db_path.write_bytes(b"untouched")
+    run(capsys, *args)
+    assert config.config_path.read_bytes() == b"audio_retention_days = 10\n"
+    assert config.db_path.read_bytes() == b"untouched"
+    hint.unlink()
+    hint.symlink_to(config.config_path)
+    run(capsys, *args, code=1)
+    assert hint.is_symlink() and config.config_path.read_bytes() == b"audio_retention_days = 10\n"
+
+
 def test_offline_normal_commands(monkeypatch):
     from mika import mcp_server
 

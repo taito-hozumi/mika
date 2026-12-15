@@ -34,6 +34,14 @@ See [Known limitations](#known-limitations) before you rely on it.
 
 After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.3.0.dmg` in `menubar/.build/`. Select this checkout’s `.venv/bin/mika` in the app settings.
 
+To monitor an existing store, run `mika init --write-cli-only --view-only` with
+`MIKA_HOME` and `MIKA_CONFIG` set for that store. Use `--cli-path /absolute/path/to/mika`
+to suggest another executable. This only writes a private `cli.json` suggestion.
+It skips setup, migration and recovery. Review the candidate in Settings and save it.
+Saved configurations take precedence. You can also enable 閲覧専用 in Settings or
+launch the app with `MIKA_VIEW_ONLY=1` to force status-only operation. Transcript
+previews are off by default and fetched only while explicitly expanded.
+
 The [roadmap](roadmap.md) (in Japanese) has the details.
 
 The first milestone is this flow, walked through in
@@ -106,8 +114,16 @@ sessions that an interrupted `mika record` left open (see
 [Interrupted recordings](#interrupted-recordings)). New directories use mode 0700
 and a new TOML uses 0600. `status` reports paths, active recording sessions,
 chunk counts, and recent transcript segments when the database exists. A
-recording session is one run of `mika record`; the CLI and the MCP tools call it
-a `session`.
+session can be opened by `mika record` or an integration using `mika.ingest`.
+
+Use `mika status --json --recent 0` for monitoring without transcript text.
+Open sessions without a local state file count toward `external_active_sessions`.
+When all open sessions are external, `recording.state` is `external`. This indicates
+an open session. To check whether audio is still arriving, use `last_audio_at`
+for the latest audio end across the store (Unix seconds, null before any audio)
+and `audio_retention_days` for the retention setting. A stale or damaged state
+file, mixed ownership or multiple local writers give `unknown`. Only a ready store
+with no open sessions reports `local_recording_allowed=true`.
 
 Run `mika` with no arguments to see all commands. `tail`, `list` and
 `show <id>` read transcripts once recordings exist; on a new store `tail`
@@ -424,12 +440,19 @@ to migrate the store.
 
 | Tool | Arguments |
 | --- | --- |
+| `list_sessions` | Optional `since`, `until`, `limit` (default 10, range 1–50), `cursor` |
 | `search_recordings` | `query`, optional `limit` (default 10, maximum 50), `cursor`, `since` and `until`, `session_id`, `recording_id`, `dedupe_seconds`, or `queries` instead of `query` |
 | `read_transcript` | `recording_id`, optional `cursor` |
 | `get_context` | `recording_id`, `seconds` from the recording start, optional `before_seconds` and `after_seconds` (each defaults to 60 and caps at 300), `all_tracks`, `cursor` |
 | [`get_screen_context`](#screen-context) (opt-in) | `recording_id`, `seconds`, optional `radius` and `include_titles` |
 
-`since` and `until` are Unix timestamps in seconds and keep hits whose absolute
+`list_sessions` and Python's `TranscriptSearch.list_sessions` filter by session
+start time (inclusive Unix seconds), with the newest sessions first. Each entry includes the total
+recording count, latest audio end (`last_recorded_at`) and up to 20 newest
+recording IDs. Check `recording_ids_truncated` for omitted IDs and use the page's
+`next_cursor` for more sessions. Open and untranscribed sessions are included.
+
+For `search_recordings`, `since` and `until` are Unix timestamps in seconds and keep hits whose absolute
 start time (recording start plus offset) falls inside the range, inclusive.
 `session_id` and `recording_id` narrow the search to one recording session or
 one recording; filters given together must all match. `dedupe_seconds` keeps
@@ -606,8 +629,9 @@ Supported UTF-8 JSONL formats are fixed by the
 | Claude Code | `user` and `assistant` rows with `sessionId`, `uuid`, `timestamp`, and `message.content` as a string or `text` blocks |
 | Codex | Rollout `session_meta` with `payload.id`, then timestamped `response_item` rows with `payload.type = "message"`, user or assistant role, and `input_text` or `output_text` blocks. Uses `payload.id` when present and derives a stable message ID from the timestamp, role and redacted text otherwise. |
 
-Before storing or indexing text, Mika masks PEM private keys, common token
-formats, Bearer and Basic credentials, and the values of fields whose names
+Before storing or indexing text, Mika masks PEM private keys, Google API keys,
+GitHub tokens, Discord webhook URLs, other common token formats, Bearer and
+Basic credentials, and the values of fields whose names
 contain terms such as `password`, `secret`, `token`, `api_key`, `authorization`
 or `cookie` (for example `x-api-key` or `GITHUB_TOKEN`). It also masks the
 values of long CLI options such as `--password`, `.netrc` password fields, the
@@ -685,6 +709,33 @@ from their first observation. Turning collection off leaves saved history in pla
 Both forms of `clear` delete only screen history and stop saving it for **all
 current sessions**, even when deleting just one session. Audio recording
 continues. Start a new recording to collect screen context again.
+
+### Attach to an existing session from Python
+
+With collection enabled, pass the store ID and exact start time retained by
+the owner of the session. Use `db.store_id(conn)` on a read-only store connection
+to obtain the ID. The attachment collects app names and bundle IDs only, even if
+the local recorder has title permission.
+
+```python
+from mika.context import attach_session_capture, read_screen_context
+
+with attach_session_capture(
+    config.db_path, store_id, session_id, expected_started_at=started_at, config=config
+) as capture:
+    # The integration owns audio registration and session closure.
+    register_audio()
+
+# After closing the session, with MCP access enabled:
+result = read_screen_context(config.db_path, store_id, config, recording_id, seconds=5)
+```
+
+The attachment pins the clear generation when opened. Pass
+`expected_clear_generation` to check an earlier observation too. Ending the
+session, clearing history, replacing the database or calling `capture.stop()`
+stops collection. Exiting the block waits for the helper to exit. Reads recheck
+the store and the permissions in the original TOML on every call and use the
+same limits as the MCP tool below.
 
 ### Share over MCP
 

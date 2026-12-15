@@ -86,6 +86,9 @@ struct RecorderCard: View {
     VStack(spacing: 6) {
       HStack {
         Text("mika").font(.system(size: 21, weight: .bold, design: .rounded)).tracking(-0.7)
+        if model.viewOnly {
+          Label("閲覧専用", systemImage: "eye").font(.caption).foregroundStyle(Color.mikaMint)
+        }
         Spacer()
         if busy && !live {
           Image(systemName: "hourglass").font(.caption).foregroundStyle(Color.mikaMint)
@@ -98,8 +101,23 @@ struct RecorderCard: View {
       ActivityWave(live: live).frame(height: 32)
       HStack {
         // An external session has no local timer or stop control.
-        if model.phase == .idle, model.status?.recording.source != nil {
+        if model.phase == .idle, model.status?.recording.state == .external {
+          if let timestamp = model.status?.lastAudioAt {
+            let date = Date(timeIntervalSince1970: timestamp)
+            TimelineView(.periodic(from: .now, by: 30)) { timeline in
+              let minutes = floor(max(0, timeline.date.timeIntervalSince(date)) / 60)
+              let age = minutes < 1 ? "1分以内" : "\(minutes.formatted())分前"
+              Text("最終到着 \(age) ／ \(date, format: .dateTime.hour().minute().second())")
+                .font(.callout).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                .help(date.formatted())
+            }
+          } else {
+            Text("最初の音声を待っています").font(.callout)
+          }
+        } else if model.phase == .idle, model.status?.recording.source != nil {
           Label("外部で管理", systemImage: "lock.fill").font(.callout)
+        } else if model.viewOnly && !unconfigured {
+          Label("状態を監視しています", systemImage: "eye").font(.callout)
         } else {
           Text(model.phase == .idle ? "00:00:00" : model.clock)
             .font(.system(size: 27, weight: .medium, design: .rounded)).monospacedDigit()
@@ -150,7 +168,7 @@ struct RecorderCard: View {
     } else if unconfigured {
       Button(action: setup) { Label("CLI を選択", systemImage: "folder.fill") }
         .buttonStyle(TransportButton()).control("setup", "Mika CLI の初期設定を開く")
-    } else if model.phase == .idle && model.status?.recording.source == nil {
+    } else if !model.viewOnly && model.phase == .idle && model.status?.recording.source == nil {
       Button(action: start) { Label("録音開始", systemImage: "record.circle.fill") }
         .buttonStyle(TransportButton()).disabled(!model.canStart)
         .control("start", "選択した音源で録音開始")

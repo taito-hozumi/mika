@@ -38,6 +38,7 @@ from mika.vector_snapshot import (
 logger = logging.getLogger(__name__)
 SEARCH_DEFAULT = 10
 SEARCH_MAX = 50
+SESSION_RECORDINGS_MAX = 20
 QUERIES_MAX = 5
 VECTOR_CANDIDATES = 100
 RERANK_DEFAULT = 30
@@ -299,6 +300,24 @@ class Cursor:
     def __post_init__(self) -> None:
         if not (0 <= self.offset < 2**63 and 0 <= self.text_offset < 2**63):
             raise ValueError("cursor offsets must be nonnegative SQLite integers")
+
+
+@dataclass(frozen=True)
+class SessionSummary:
+    session_id: int
+    started_at: float
+    ended_at: float | None
+    recording_count: int
+    last_recorded_at: float | None
+    recording_ids: list[int]
+    recording_ids_truncated: bool
+
+
+@dataclass(frozen=True)
+class SessionPage:
+    sessions: list[SessionSummary]
+    truncated: bool = False
+    next_cursor: Cursor | None = None
 
 
 @dataclass(frozen=True)
@@ -982,6 +1001,74 @@ class TranscriptSearch:
             self._rejected_snapshot = (snapshot.identity, state)
             self._drop_snapshot()
             return _vector_matches_many(conn, self.model, queries, **scope)
+
+    def list_sessions(
+        self,
+        since: float | None = None,
+        until: float | None = None,
+        limit: int = SEARCH_DEFAULT,
+        cursor: Cursor | None = None,
+    ) -> SessionPage:
+        """List sessions newest first by inclusive Unix start time, even without transcripts."""
+        if type(limit) is not int or not 1 <= limit <= SEARCH_MAX:
+            raise ValueError(f"limit must be an integer from 1 to {SEARCH_MAX}")
+        for value in (since, until):
+            if value is not None and (
+                type(value) not in (int, float)
+                or not -sys.float_info.max <= value <= sys.float_info.max
+            ):
+                raise ValueError("since and until must be finite Unix timestamps")
+        since = float(since) if since is not None else None
+        until = float(until) if until is not None else None
+        if cursor is None:
+            cursor = Cursor()
+        if (
+            not isinstance(cursor, Cursor)
+            or type(cursor.offset) is not int
+            or type(cursor.text_offset) is not int
+            or cursor.text_offset
+        ):
+            raise ValueError("expected a session cursor without a text offset")
+        with db.open_db(self.path, read_only=True) as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute(
+                """SELECT id, started_at, ended_at FROM sessions
+                   WHERE (? IS NULL OR started_at >= ?) AND (? IS NULL OR started_at <= ?)
+                   ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?""",
+                (since, since, until, until, limit + 1, cursor.offset),
+            ).fetchall()
+            if not rows:
+                return SessionPage([])
+            next_cursor = Cursor(cursor.offset + limit) if len(rows) > limit else None
+            rows = rows[:limit]
+            # Rank just this page's recordings in one pass, keeping the full aggregates.
+            placeholders = ",".join("?" for _ in rows)
+            recordings = conn.execute(
+                f"""WITH ranked AS (
+                    SELECT session_id, id,
+                        count(*) OVER (PARTITION BY session_id) AS total,
+                        max(started_at + duration_seconds) OVER (PARTITION BY session_id) AS last,
+                        row_number() OVER (
+                            PARTITION BY session_id ORDER BY started_at DESC, id DESC
+                        ) AS pos
+                    FROM recordings WHERE session_id IN ({placeholders})
+                )
+                SELECT session_id, id, total, last FROM ranked
+                WHERE pos <= ? ORDER BY session_id, pos""",
+                (*[row["id"] for row in rows], SESSION_RECORDINGS_MAX),
+            )
+            ids = defaultdict(list)
+            totals = {}
+            for sid, rid, count, last in recordings:
+                ids[sid].append(rid)
+                totals[sid] = count, last
+            sessions = []
+            for sid, start, end in rows:
+                count, last = totals.get(sid, (0, None))
+                sessions.append(
+                    SessionSummary(sid, start, end, count, last, ids[sid], count > len(ids[sid]))
+                )
+            return SessionPage(sessions, next_cursor is not None, next_cursor)
 
     def search_recordings(
         self,

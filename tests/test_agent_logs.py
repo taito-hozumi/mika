@@ -239,6 +239,15 @@ def test_redaction_and_diagnostics(logs, tmp_path, caplog):
     ("line", "expected", "secret_fragment"),
     [
         pytest.param(
+            " ".join(
+                prefix + "syntheticproviderprobe"
+                for prefix in ("AIza", "ghu_", "https://canary.discord.com/api/webhooks/0/")
+            ),
+            "[REDACTED] [REDACTED] [REDACTED]",
+            "syntheticproviderprobe",
+            id="provider-credentials",
+        ),
+        pytest.param(
             'password=abc" synthetic double"ghi label=visible',
             "password=[REDACTED] label=visible",
             "synthetic double",
@@ -463,6 +472,23 @@ def test_redaction_regressions_in_import_fts_and_mcp(
 )
 def test_redaction_of_quoted_and_overlapping_values(line, expected):
     assert redact(line) == expected
+
+
+def test_synthetic_provider_secrets_and_webhooks():
+    fake = "dummy_" * 4
+    tokens = ["AIza" + fake + "-x", "github_pat_" + fake]
+    tokens.extend(f"gh{kind}_{fake}" for kind in "pousr")
+    urls = [
+        f"https://{prefix}{host}.com/api/webhooks/0000/{fake}?wait=true"
+        for prefix in ("", "ptb.", "canary.")
+        for host in ("discord", "discordapp")
+    ]
+    for secret in tokens + urls:
+        assert redact(f'before "{secret}" after') == 'before "[REDACTED]" after'
+        assert redact(f"例は{secret} です") == "例は[REDACTED] です"
+    assert redact(" ".join(tokens)) == " ".join(["[REDACTED]"] * len(tokens))
+    public = "AIza_example gho_short https://discord.com/api/users/1"
+    assert redact(public) == public
 
 
 def test_only_standalone_long_token_prefixes_are_redacted():

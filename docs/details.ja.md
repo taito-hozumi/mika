@@ -26,6 +26,12 @@ v0.3.0 は開発者向けのプレビュー版です。文字起こしには手�
 
 CLI と録音ヘルパーのセットアップ後、リポジトリ直下で `./menubar/scripts/package-app.sh --dmg` を実行すると、`menubar/.build/` にアドホック署名の `Mika.app` と `Mika-0.3.0.dmg` ができます。アプリの設定で、このリポジトリの `.venv/bin/mika` を選択してください。
 
+既存の録音を監視する場合は、対象の `MIKA_HOME` と `MIKA_CONFIG` を指定して `mika init --write-cli-only --view-only` を実行します。別の CLI は `--cli-path /絶対パス/mika` で指定できます。書き込むのはアプリの候補ファイル `cli.json` だけです。DB の初期化・移行、録音の回復、設定ファイルの変更は行いません。アプリで候補を選び、設定を確認して保存してください。すでに設定がある場合は保存済みの内容が優先されます。
+
+「詳細設定」の「環境」で「閲覧専用」をオンにして保存すると、録音操作と手動の文字起こしを無効にできます。アプリの起動時に `MIKA_VIEW_ONLY=1` を指定すると、設定にかかわらず閲覧専用になります。最近の文字起こしは既定で非表示です。表示を許可し、プレビューを展開している間だけ取得します。
+
+`mika status --json --recent 0` で本文を取得せずに状態を確認できます。開いている録音回のうち、ローカルの状態ファイルがないものを `external_active_sessions` に数えます。外部録音だけが進行中なら `recording.state` は `external` です。実際に音声が届いているかは、全録音の最新の終了時刻 `last_audio_at`（Unix 秒、未到着なら null）で確認してください。原音の保持日数は `audio_retention_days` です。状態ファイルの破損やロック切れ、ローカルと外部の混在、複数のローカル録音は `unknown` になります。`local_recording_allowed` は、設定済みで進行中の録音回がないときだけ true です。
+
 今後の計画は [ロードマップ](roadmap.md) を参照してください。
 
 最初のマイルストーンは、次の流れが通ることです。実際の手順は [最初のマイルストーンを試す](#最初のマイルストーンを試す) にまとめています。
@@ -242,10 +248,13 @@ uv sync --locked --extra mcp --extra asr --extra search
 
 | ツール | 主な引数 | 用途 |
 | --- | --- | --- |
+| `list_sessions` | `since` / `until`、`limit`（既定 10、1〜50）、`cursor` | 開始時刻の新しい順で録音回を一覧する |
 | `search_recordings` | `query`（または `queries`）、`limit`（既定 10 / 最大 50）、`cursor`、`since` / `until`、`session_id`、`recording_id`、`dedupe_seconds` | 文字起こしを検索する |
 | `read_transcript` | `recording_id`、`cursor` | 指定した録音の文字起こしを通しで読む |
 | `get_context` | `recording_id`、`seconds`、`before_seconds` / `after_seconds`（既定 60 秒 / 最大 300 秒）、`all_tracks`、`cursor` | 該当箇所の前後の文脈を読む |
 | [`get_screen_context`](#画面文脈)（任意） | `recording_id`、`seconds`、任意で `radius`、`include_titles` | 終了した録音回で、指定時刻の前後に表示されたアプリを調べる（最大 2 KiB、ページングなし） |
+
+`list_sessions` と Python の `TranscriptSearch.list_sessions` は、録音回の開始時刻で絞り込みます。進行中や文字起こし前の録音回も対象です。各回の録音総数、最後の音声の終了時刻（`last_recorded_at`）、新しい順で最大20件の録音 ID を返します。ID の省略は `recording_ids_truncated`、次のページは `next_cursor` で確認できます。
 
 引数のポイント：
 
@@ -365,6 +374,8 @@ uv run mika import-agent-logs
 
 ### シークレットの自動伏せ字（マスキング）について
 
+Google API キー、GitHub トークン、Discord Webhook URL も取り込み時に伏せ字にします。取り込み済みの本文には遡って適用されません。
+
 保存・インデックス化する前に、PEM 秘密鍵、よくある形式のトークン、Bearer / Basic 認証情報、`password`・`secret`・`token`・`api_key`・`authorization`・`cookie` などを含むキーの値（`x-api-key`、`GITHUB_TOKEN` 等）、`--password` 等の長い CLI オプション値、`.netrc` のパスワード欄、`Cookie` / `Set-Cookie` ヘッダー値、URL 内のパスワード（`https://user:[REDACTED]@host/`）を自動で伏せ字にします（`max_tokens` や `token_count` のような件数パラメータは残します）。パスや秘密情報を含んでいた出典項目も中身の見えない ID に置き換えます。
 
 ただし、伏せ字はパターン照合で行っているため、**未知の形式の秘密情報はそのまま保存され、MCP クライアントに返る可能性があります**。取り込むファイルは必ず自分で確認したうえで選んでください。
@@ -410,6 +421,12 @@ mika context clear --all
 画面文脈の保持期間は原音とは別です。`retention_days` の既定値 `0` では無期限に保存し、1〜3650 を指定すると各区間の開始からその日数で期限切れになります。記録を無効にしても保存済みの履歴は残ります。
 
 `clear` は画面文脈の履歴だけを削除します。1 回分だけを削除した場合も、**進行中のすべての録音回**で画面文脈の保存が止まります。音声の録音は続きます。画面文脈の記録は次の録音から再開します。
+
+### Python で進行中の録音回に画面文脈を関連付ける
+
+画面文脈を有効にしたうえで、録音開始時に保持したストア ID、録音回 ID、正確な開始時刻を `mika.context.attach_session_capture(config.db_path, store_id, session_id, expected_started_at=started_at, config=config)` に渡します。ストア ID は読み取り専用の接続で `db.store_id(conn)` から取得できます。収集するのはアプリ名とバンドル ID だけです。録音回の終了、履歴消去、DB の交換、停止指示で収集が止まります。戻り値は `with` で使うか、終了時に `close()` を呼んでください。関連付け時点の消去世代を固定します。以前の世代とも照合する場合は `expected_clear_generation` を指定します。
+
+`mika.context.read_screen_context(config.db_path, store_id, config, recording_id, seconds, radius=30, include_titles=False)` は毎回ストアと設定ファイルの許可を再確認します。返す情報の範囲と上限は次の MCP ツールと共通です。
 
 ### MCP で画面文脈を読む
 

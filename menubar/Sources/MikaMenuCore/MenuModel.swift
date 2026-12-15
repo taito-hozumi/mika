@@ -22,6 +22,8 @@ struct Duck {
 
 @MainActor @Observable public final class MenuModel {
   public private(set) var configuration: Configuration
+  public let forcedViewOnly: Bool
+  public var viewOnly: Bool { forcedViewOnly || configuration.viewOnly }
   public private(set) var status: Status?
   public private(set) var devices: Devices?
   public private(set) var phase = Phase.idle
@@ -41,6 +43,7 @@ struct Duck {
     set {
       guard canQuit, newValue != preferredUID else { return }
       preferredUID = newValue
+      guard !viewOnly else { return }
       devices = nil
       invalidate()
       refresh(devices: true)
@@ -49,19 +52,29 @@ struct Duck {
   public var preferredMicUnavailable: Bool {
     !preference.isEmpty && devices?.mic?.uid != preference
   }
-  public var hidePreview = false {
+  public var hidePreview = true {
     didSet {
-      status?.recentSegments = []
-      if visible { refresh() }
+      if hidePreview { setPreviewExpanded(false) }
     }
   }
+  public private(set) var previewExpanded = false
+
+  public func setPreviewExpanded(_ expanded: Bool) {
+    let show = expanded && visible && !hidePreview
+    guard previewExpanded != show else { return }
+    previewExpanded = show
+    panelVersion += 1
+    status?.recentSegments = []
+    if show { refresh() }
+  }
+
   public var duckEnabled = false { didSet { later() } }
   public var invited: Bool { duck.invited }
   public var canStart: Bool {
-    phase == .idle && !quitting && !sleeping && !working && status?.setup == .ready
-      && status?.recording.state == .idle
+    !viewOnly && phase == .idle && !quitting && !sleeping && !working
+      && status?.permitsStart == true
   }
-  public var canStop: Bool { [.checking, .starting, .recording].contains(phase) }
+  public var canStop: Bool { !viewOnly && [.checking, .starting, .recording].contains(phase) }
   public var canQuit: Bool { phase == .idle && !working }
   public var hasProblem: Bool {
     message != nil || warning != nil || status == nil || status?.setup != .ready
@@ -90,12 +103,15 @@ struct Duck {
   public convenience init(configuration: Configuration) {
     self.init(
       configuration: configuration, runner: ProcessRunner(),
+      forcedViewOnly: Configuration.forcesViewOnly(ProcessInfo.processInfo.environment),
       now: { ProcessInfo.processInfo.systemUptime })
   }
 
   init(
-    configuration: Configuration, runner: any Runner, now: @escaping @MainActor () -> TimeInterval
+    configuration: Configuration, runner: any Runner, forcedViewOnly: Bool = false,
+    now: @escaping @MainActor () -> TimeInterval
   ) {
+    self.forcedViewOnly = forcedViewOnly
     self.configuration = configuration
     self.runner = runner
     self.now = now
@@ -112,6 +128,7 @@ struct Duck {
   public func configure(_ value: Configuration) {
     guard canQuit, !diagnosing else { return }
     invalidate()
+    setPreviewExpanded(false)
     configuration = value
     status = nil
     devices = nil
@@ -121,6 +138,7 @@ struct Duck {
   public func panel(_ open: Bool) {
     panelVersion += 1
     visible = open
+    previewExpanded = false
     diagnostics = nil
     status?.recentSegments = []
     if open { refresh(devices: true) }
@@ -167,7 +185,9 @@ struct Duck {
     if let stopTime, now() - stopTime > 30 { message = "保存処理を待っています" }
     guard !sleeping && !quitting else { return }
     checkDuck(verified: false)
-    let busy = working || (status?.pendingChunks ?? 0) > 0 || (status?.processingChunks ?? 0) > 0
+    let busy =
+      viewOnly || working || (status?.activeSessions ?? 0) > 0
+      || (status?.pendingChunks ?? 0) > 0 || (status?.processingChunks ?? 0) > 0
     if !querying && (visible || busy) && now() - lastQuery >= (visible ? 3 : 15) {
       refresh()
     }
@@ -180,7 +200,7 @@ struct Duck {
   // Coalesce panel, wake and timer requests. A start always queues its own fresh probe.
   public func refresh(devices probe: Bool = false) {
     guard !configuration.executable.isEmpty, !sleeping, !quitting else { return }
-    needsDevices = needsDevices || probe
+    needsDevices = !viewOnly && (needsDevices || probe)
     if querying {
       pending = true
       return
@@ -190,7 +210,7 @@ struct Duck {
     let listing = needsDevices
     needsDevices = false
     let panel = panelVersion
-    let recent = visible && !hidePreview ? "5" : "0"
+    let recent = previewExpanded ? "5" : "0"
     let args =
       ["status", "--json", "--recent", recent]
       + (listing ? ["--devices"] + microphoneArgs() : [])
@@ -213,11 +233,11 @@ struct Duck {
         if phase == .checking { cancelCheck() }
         return
       }
-      if panel != panelVersion || !visible || hidePreview { snapshot.recentSegments = [] }
+      if panel != panelVersion || !previewExpanded { snapshot.recentSegments = [] }
       status = snapshot
       if listing { devices = snapshot.devices }
       if phase == .checking && listing {
-        guard snapshot.setup == .ready, snapshot.recording.state == .idle,
+        guard !viewOnly, snapshot.permitsStart,
           let mic = devices?.mic, preference.isEmpty || preference == mic.uid,
           !fromDuck || quiet
         else {
@@ -232,7 +252,7 @@ struct Duck {
   }
 
   public func start(duck useDuck: Bool = false) {
-    guard canStart, !useDuck || invited, selected != .system else { return }
+    guard canStart, !useDuck || invited, selected == .mic || selected == .both else { return }
     invalidate()
     source = useDuck ? .mic : selected
     fromDuck = useDuck
@@ -349,7 +369,7 @@ struct Duck {
   }
 
   public func diagnose() {
-    guard !diagnosing, !configuration.executable.isEmpty else { return }
+    guard !viewOnly, !diagnosing, !configuration.executable.isEmpty else { return }
     diagnosing = true
     let panel = panelVersion
     Task {
