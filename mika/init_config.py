@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import os
+import re
 import stat
 import tempfile
 import tomllib
@@ -11,7 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
-from mika.config import Config, default_toml, parse_config
+from mika.config import Config, config_paths, default_toml, parse_config
 from mika.storage import mkdir_private
 
 
@@ -103,6 +104,40 @@ def _write(path: Path, content: bytes, suffix: str) -> Path:
             name.unlink(missing_ok=True)
             raise
     return name
+
+
+def set_retention(days: int, expected_days: int, *, confirm_shortening: bool) -> None:
+    """Change just the top-level integer. Validate the whole edit before replacing the file."""
+    if "MIKA_AUDIO_RETENTION_DAYS" in os.environ:
+        raise ValueError("Retention is overridden by MIKA_AUDIO_RETENTION_DAYS")
+    path, _ = config_paths(os.environ)
+    source = Snapshot.read(path)
+    raw = source.raw()
+    current = parse_config(raw, os.environ).audio_retention_days
+    if current != expected_days:
+        raise ValueError("Retention changed. Check status again before saving.")
+    if current == days:
+        return
+    if days > 0 and (current == 0 or days < current) and not confirm_shortening:
+        raise ValueError("Shortening retention requires --confirm-shortening")
+    expected = {**raw, "audio_retention_days": days}
+    parse_config(expected, os.environ)
+    content = source.content or b""
+    if "audio_retention_days" in raw:
+        # Match only a standalone integer assignment. Reject ambiguous matches (e.g.
+        # another assignment inside a multiline string) instead of reformatting TOML.
+        content, count = re.subn(
+            rb"""(?m)^([ \t]*["']?audio_retention_days["']?[ \t]*=[ \t]*)[^\s#]+""",
+            lambda m: m[1] + str(days).encode(),
+            content,
+        )
+        if count != 1:
+            raise ValueError("Cannot safely edit audio_retention_days")
+    else:
+        content = f"audio_retention_days = {days}\n".encode() + content
+    if tomllib.loads(content.decode()) != expected:
+        raise ValueError("Unexpected TOML changes")
+    source.publish(content, backup=False)
 
 
 def value(config: Config, name: str):

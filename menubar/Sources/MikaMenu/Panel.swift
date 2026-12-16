@@ -57,7 +57,9 @@ struct Panel: View {
         open(.environment)
       }
       if !unconfigured {
-        let showInputs = !model.viewOnly && model.status != nil && model.status?.recording.state != .external
+        let showInputs = !model.viewOnly && model.status != nil
+          && (model.status?.recording.state != .external || model.status?.permitsStart == true
+            || model.phase != .idle)
         if showInputs {
           SourceCards(model: model)
         }
@@ -215,6 +217,10 @@ extension MenuModel {
     } else if status.recording.state == .unknown {
       items.append(
         "終了を確認できない録音が \(status.activeSessions) 件あります。録音状態を確認してください。")
+    } else if !viewOnly && phase == .idle && status.localRecordingAllowed == false
+      && [.idle, .external].contains(status.recording.state)
+    {
+      items.append("この Mac では録音を開始できません。保存先の書き込み権限を確認してください。")
     }
     for item in status.warnings
     where item.code != "session_unverified" && !items.contains(item.message) {

@@ -30,7 +30,7 @@ CLI と録音ヘルパーのセットアップ後、リポジトリ直下で `./
 
 「詳細設定」の「Mika 本体との接続」で「閲覧専用」をオンにして保存すると、録音操作と手動の文字起こしを無効にできます。アプリの起動時に `MIKA_VIEW_ONLY=1` を指定すると、設定にかかわらず閲覧専用になります。最近の文字起こしは既定で非表示です。表示を許可し、プレビューを展開している間だけ取得します。
 
-`mika status --json --recent 0` で本文を取得せずに状態を確認できます。開いている録音回のうち、ローカルの状態ファイルがないものを `external_active_sessions` に数えます。外部録音だけが進行中なら `recording.state` は `external` です。実際に音声が届いているかは、全録音の最新の終了時刻 `last_audio_at`（Unix 秒、未到着なら null）で確認してください。原音の保持日数は `audio_retention_days` です。状態ファイルの破損やロック切れ、ローカルと外部の混在、複数のローカル録音は `unknown` になります。`local_recording_allowed` は、設定済みで進行中の録音回がないときだけ true です。
+`mika status --json --recent 0` で本文を取得せずに状態を確認できます。未終了の録音回のうち、ローカルの状態ファイルも録音ロックもないものを `external_active_sessions` に数えます。外部録音だけなら `recording.state` は `external` です。ローカル録音があれば、その状態を表示します。マイクを閉じている間も `recording` のままで、`recording.mic_suspended` が true になり、`recording.yield_reason` に理由が入ります。理由がないときは null です。ロックや状態ファイルの破損、未回復の録音回、複数のローカル録音は `unknown` になります。設定済みで書き込み可能な保存先にローカル録音がなく、閲覧専用でもないときは、外部録音中でも `local_recording_allowed` が true になります。音声の到着状況は全録音の最新の終了時刻 `last_audio_at`（Unix 秒、未到着なら null）、原音の保持日数は `audio_retention_days` で確認できます。
 
 今後の計画は [ロードマップ](roadmap.md) を参照してください。
 
@@ -137,6 +137,12 @@ transcribe = true    # 録音と並行して文字起こしする
 - 16 GB の Mac では、`[asr]` に `residency = "release_when_idle"` を指定すると、使わない時間が `idle_release_seconds` 続いたときに読み込んだモデルを解放できます。
 
 ### 録音する
+
+システム音声から Apple Music、Apple TV、Amazon Music、Prime Video、Spotify を既定で除外します。Chrome は Web 会議の音声も扱うため対象外です。`[record]` の `exclude_media_apps = false` で既定の除外を解除できます。`exclude_bundle_ids` には追加するアプリの Bundle ID、`exclude_bundle_prefixes` にはヘルパーなどの Bundle ID の先頭部分を配列で指定します。アプリ起動や情報の取得には遅れがあり、音声が一部入ることがあります。録音ヘルパーは同じチェックアウトからビルドし直してください。
+
+`--source both` で `--mic-suspended` を付けると、マイクを開かずにシステム音声と無音を記録します。任意の `yield_check_command` は信頼できるローカルコマンドと引数の配列です。起動時と録音中（既定は 30 秒間隔）に実行し、標準出力の `{"yield":true,"reason":"busy"}` でマイクを閉じます。失敗時は現状を保ち、既定では false を 3 回続けて確認すると録音回を区切って復帰します。マイクが使えない間はシステム音声を記録します。理由は状態表示に使うので機密情報を含めないでください。[制御プロトコル](../recorder/PROTOCOL.md#microphone-control)も参照してください。
+
+`daily_split_hour`（0〜23、既定は無効）を設定すると、現地時刻で指定の時刻を過ぎたときに録音回を閉じ、保持期限を確認して再開します。保持日数は別設定です。10 日にするには TOML の先頭で `audio_retention_days = 10` と指定します。
 
 ```sh
 uv run mika record                  # マイクだけ（既定）
@@ -471,6 +477,13 @@ source = "mic"
 rotate_seconds = 60
 helper_path = ""
 transcribe = true
+exclude_media_apps = true
+exclude_bundle_ids = []
+exclude_bundle_prefixes = []
+yield_check_command = []
+yield_poll_seconds = 30
+yield_resume_confirmations = 3
+# daily_split_hour = 0
 
 [search]
 embedding_model = "ruri-v3-30m"

@@ -1,6 +1,6 @@
 import Foundation
 
-public enum Source: String, Decodable, Sendable {
+public enum Source: String, Codable, Sendable {
   case mic, both, system, external
 }
 
@@ -19,6 +19,8 @@ public enum Capture: String, Decodable, Sendable {
 
 public struct Recording: Decodable, Sendable {
   public let state: Capture
+  public let micSuspended: Bool?
+  public let yieldReason: String?
   @Nullable public var isRecording: Bool?
   @Nullable public var source: Source?
   @Nullable public var sessionId: Int?
@@ -77,8 +79,9 @@ public struct Status: Decodable, Sendable {
   // partially upgraded response, or let a stray true override an active session.
   public var permitsStart: Bool {
     let legacy = externalActiveSessions == nil && audioRetentionDays == nil && lastAudioAt == nil
-    return setup == .ready && recording.state == .idle && activeSessions == 0
-      && (localRecordingAllowed ?? legacy)
+    guard setup == .ready else { return false }
+    if recording.state == .external { return localRecordingAllowed == true }
+    return recording.state == .idle && activeSessions == 0 && (localRecordingAllowed ?? legacy)
   }
 
   static func parse(_ data: Data) throws -> Status {
@@ -92,6 +95,7 @@ public struct Status: Decodable, Sendable {
       s.recentSegments.allSatisfy({ $0.id > 0 && $0.recordingId > 0 && !$0.text.isEmpty }),
       (0...s.activeSessions).contains(s.externalActiveSessions ?? 0),
       (s.audioRetentionDays ?? 0) >= 0,
+      r.micSuspended != true || r.source == .both,
       s.warnings.allSatisfy({ $0.track != .both && $0.track != .external && !$0.code.isEmpty }),
       s.devices?.mic?.uid.isEmpty != true,
       s.devices?.inputs.allSatisfy({ !$0.uid.isEmpty && ($0.inputChannels ?? 1) > 0 }) != false
@@ -110,9 +114,11 @@ public struct Status: Decodable, Sendable {
       guard s.activeSessions > 0, s.externalActiveSessions == s.activeSessions,
         r.source == .external, r.isRecording == true, r.sessionId == nil, r.readyAt == nil,
         s.localRecordingAllowed == false
+          || (r.micSuspended == false && s.localRecordingAllowed == true)
       else { throw ProtocolError.invalid }
     case .starting, .recording, .stopping:
-      guard s.activeSessions == 1, (s.externalActiveSessions ?? 0) == 0,
+      guard s.activeSessions - (s.externalActiveSessions ?? 0) == 1,
+        s.localRecordingAllowed != true,
         (r.sessionId ?? 0) > 0, r.source != nil, r.source != .external,
         r.isRecording == (r.state == .recording ? true : nil),
         r.state != .recording || r.readyAt != nil,
@@ -124,9 +130,13 @@ public struct Status: Decodable, Sendable {
 }
 
 struct Event: Decodable, Sendable {
-  enum Kind: String, Decodable { case starting, ready, warning, capture_ended }
+  enum Kind: String, Decodable { case starting, ready, warning, capture_ended, mic_state }
+  enum MicState: String, Decodable { case active, suspended, failed }
+  let state: MicState?
+  let yieldReason: String?
   let v: Int
   let event: Kind
+  let restarting: Bool?
   let sessionId: Int?
   let source: Source?
   let readyAt: Double?

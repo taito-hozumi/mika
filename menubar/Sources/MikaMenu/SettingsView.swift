@@ -12,6 +12,7 @@ struct SettingsView: View {
   @State private var candidates: [Configuration] = []
   @State private var showAdvanced: Bool
   @State private var showPaths = false
+  @State private var shorterRetention: RetentionChange?
   private let prefs = UserDefaults.standard
 
   init(model: MenuModel, login: Login, section: SettingsSection, back: @escaping () -> Void) {
@@ -45,6 +46,9 @@ struct SettingsView: View {
             if !model.viewOnly && model.status != nil {
               group("マイク入力", "mic.fill") { microphone }.id(SettingsSection.microphone)
             }
+            if !model.viewOnly || model.status?.audioRetentionDays != nil {
+              group("録音と原音の保持", "waveform") { recording }
+            }
             group("アプリ動作", "switch.2") { behavior }
             if !model.configuration.executable.isEmpty {
               group("診断", "stethoscope") { diagnostics }.id(SettingsSection.diagnostics)
@@ -62,6 +66,19 @@ struct SettingsView: View {
       }
     }
     .frame(width: 356, height: 490)
+    .alert(
+      "原音の保持期間を短くしますか？",
+      isPresented: Binding(
+        get: { shorterRetention != nil }, set: { if !$0 { shorterRetention = nil } }),
+      presenting: shorterRetention
+    ) { change in
+      Button("短くする", role: .destructive) {
+        model.setRetention(change, confirmed: true)
+      }.control("retention.confirm", "原音の保持期間を短くする")
+      Button("キャンセル", role: .cancel) {}.control("retention.cancel", "保持期間の変更を取り消す")
+    } message: { change in
+      Text("保持期間を\(change.days)日に短くすると、次回整理時に期限を超えた録音音声が削除されます。")
+    }
   }
 
   private func group<Content: View>(
@@ -123,6 +140,46 @@ struct SettingsView: View {
   private func setting(_ title: String, isOn: Binding<Bool>) -> some View {
     Toggle(isOn: isOn) {
       Text(title).frame(maxWidth: .infinity, alignment: .leading)
+    }
+  }
+
+  @ViewBuilder private var recording: some View {
+    if !model.viewOnly {
+      setting("常時録音（Always-On）", isOn: $model.alwaysOn)
+        .toggleStyle(.switch).controlSize(.small).tint(.mikaAccent)
+        .disabled(model.configuration.executable.isEmpty)
+        .control("alwaysOn", "常時録音を切り替える")
+      if model.autoResumeBlocked, let message = model.message {
+        Text(message).font(.callout).foregroundStyle(.orange)
+      }
+      Text(model.manuallyStopped && model.alwaysOn
+        ? "手動停止中です。「録音開始」を押すまで自動で再開しません。"
+        : "オンにするとすぐに録音し、アプリ起動時やスリープ復帰時も自動で開始します。手動停止は再起動後も続きます。")
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+    if let current = model.status?.audioRetentionDays {
+      if !model.viewOnly { Divider() }
+      Picker("原音の保持期間", selection: Binding(
+        get: { current },
+        set: { days in
+          let change = RetentionChange(current: current, days: days)
+          if change.shortens { shorterRetention = change } else { model.setRetention(change) }
+        })
+      ) {
+        ForEach(Set([7, 10, 14, 30, current]).sorted().filter { $0 > 0 }, id: \.self) { days in
+          Text("\(days)日").tag(days)
+        }
+        Text("無期限（自動削除なし）").tag(0)
+      }
+      .control("retention", "録音した原音の保持期間")
+      .disabled(model.viewOnly || model.savingRetention)
+      if !model.viewOnly {
+        Text("起動中の録音や文字起こしには、次にそれぞれを起動したときから反映されます。")
+          .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    if let error = model.retentionError {
+      Text(error).font(.callout).foregroundStyle(.orange)
     }
   }
 

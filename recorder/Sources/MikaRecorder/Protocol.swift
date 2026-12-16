@@ -43,23 +43,44 @@ struct RecordOptions {
     let duration: Double?
     /// The UID of the microphone to record from while it is connected (`--mic-device`).
     let micDevice: String?
+    let micSuspended: Bool
+    let exclusions: ProcessExclusions
 
     init(_ arguments: [String]) throws {
         let allowed = ["--source", "--out-dir", "--rotate-seconds", "--synthetic",
                        "--synthetic-hz", "--duration", "--mic-device"]
         var values: [String: String] = [:]
-        guard arguments.count.isMultiple(of: 2) else {
-            throw RecorderError("Each record option requires a value.")
-        }
-        for index in stride(from: 0, to: arguments.count, by: 2) {
-            let option = arguments[index]
+        var ids: [String] = []
+        var prefixes: [String] = []
+        var arguments = arguments.makeIterator()
+        while let option = arguments.next() {
+            if option == "--mic-suspended", values[option] == nil {
+                values[option] = "true"
+                continue
+            }
+            guard let value = arguments.next() else {
+                throw RecorderError("Missing value for \(option).")
+            }
+            if option == "--exclude-bundle-id" || option == "--exclude-bundle-prefix" {
+                guard value.range(of: #"^[A-Za-z0-9_.-]{1,255}\z"#, options: .regularExpression) != nil else {
+                    throw RecorderError("Invalid bundle identifier or prefix.")
+                }
+                if option == "--exclude-bundle-id" { ids.append(value) }
+                else { prefixes.append(value) }
+                continue
+            }
             guard allowed.contains(option), values[option] == nil else {
                 throw RecorderError("Unknown or repeated record option: \(option)")
             }
-            values[option] = arguments[index + 1]
+            values[option] = value
         }
+        exclusions = ProcessExclusions(ids: ids, prefixes: prefixes)
+        micSuspended = values["--mic-suspended"] != nil
         guard let source = Source(rawValue: values["--source"] ?? "") else {
             throw RecorderError("--source must be mic, system, or both.")
+        }
+        guard !micSuspended || source == .both else {
+            throw RecorderError("--mic-suspended requires --source both.")
         }
         self.source = source
 
@@ -244,4 +265,46 @@ func devicesReport(
     return inputDeviceReport(
         devices.map(\.candidate), pinnedUID: pinnedUID, pinnedLookup: pinnedUID.map(resolve) ?? .absent
     )
+}
+
+/// Version 1 also accepts an omitted version. Ignore unrelated stdin bytes
+/// (legacy keepalives), including the rest of an oversized line.
+struct ControlInput {
+    private struct Command: Decodable {
+        let v: Int?
+        let cmd: String
+        let request_id: String?
+    }
+
+    private var line = Data()
+    private var overflow = false
+    private var requests: [String?] = []
+
+    mutating func consume(_ bytes: ArraySlice<UInt8>) -> Bool {
+        for byte in bytes {
+            if byte == 10 {
+                defer {
+                    line.removeAll(keepingCapacity: true)
+                    overflow = false
+                }
+                guard !overflow, let item = try? JSONDecoder().decode(Command.self, from: line),
+                      item.v ?? 1 == 1 else { continue }
+                if item.cmd == "stop" { return true }
+                if item.cmd == "suspend_mic", (item.request_id?.utf8.count ?? 0) <= 128,
+                   requests.count < 64 {
+                    requests.append(item.request_id)
+                }
+            } else if line.count < 4096 {
+                line.append(byte)
+            } else {
+                overflow = true
+            }
+        }
+        return false
+    }
+
+    mutating func takeSuspensions() -> [String?] {
+        defer { requests.removeAll() }
+        return requests
+    }
 }

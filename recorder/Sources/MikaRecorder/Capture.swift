@@ -208,6 +208,10 @@ struct CaptureFormatUnavailable: LocalizedError {
 
 final class SystemCapture: DeviceCapture {
     private var tap = AudioObjectID(kAudioObjectUnknown)
+    private let exclusions: ProcessExclusions
+    private var monitor: ProcessMonitor?
+
+    func takeExclusionWarning() -> Bool { monitor?.takeWarning() == true }
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var ioProc: AudioDeviceIOProcID?
     private var running = false
@@ -216,7 +220,8 @@ final class SystemCapture: DeviceCapture {
     private let queue = DispatchQueue(label: "mika.system-capture.properties")
     private let listeners: ListenerSet
 
-    init(listenerAPI: PropertyListenerAPI = .coreAudio) {
+    init(listenerAPI: PropertyListenerAPI = .coreAudio, exclusions: ProcessExclusions = .init()) {
+        self.exclusions = exclusions
         listeners = ListenerSet(api: listenerAPI, queue: queue)
     }
 
@@ -236,10 +241,9 @@ final class SystemCapture: DeviceCapture {
             throw RecorderError("Core Audio returned no process object for the recorder.")
         }
 
-        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [ownProcess])
-        description.name = "Mika system audio"
-        description.isPrivate = true
-        description.muteBehavior = .unmuted
+        let monitor = ProcessMonitor(exclusions, own: ownProcess)
+        self.monitor = monitor
+        let description = monitor.description
         try requireSuccess(AudioHardwareCreateProcessTap(description, &tap), "Create process tap")
 
         var stream = AudioStreamBasicDescription()
@@ -290,6 +294,7 @@ final class SystemCapture: DeviceCapture {
                 inbox.copy(input, time: inputTime)
             }, "Install aggregate device IOProc"
         )
+        monitor.start(tap: tap, queue: queue, listeners: listeners)
         try requireSuccess(AudioDeviceStart(device, ioProc), "Start system audio recording")
         running = true
         startedAt = mach_continuous_time()
@@ -300,6 +305,8 @@ final class SystemCapture: DeviceCapture {
     // keeps the block: a failed stop is only reported, as in protocol v1.
     func stop() {
         listeners.removeAll { reportCleanup($0, "remove Core Audio property listener") }
+        monitor?.stop(on: queue)
+        monitor = nil
         if running {
             reportCleanup(AudioDeviceStop(device, ioProc), "stop aggregate IO")
             running = false

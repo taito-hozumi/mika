@@ -52,7 +52,7 @@ Target: Apple Silicon, macOS 14.2 or later (`platforms: [.macOS("14.2")]`).
   message and `inputs` is empty when the list cannot be read. This
   command only reads device properties, stream formats included: it starts no
   audio IO, changes no device setting and shows no permission dialog.
-- `mika-recorder record --source mic|system|both --out-dir <absolute-path> [--rotate-seconds 60] [--synthetic <sine|silence>] [--synthetic-hz 440] [--duration <seconds>] [--mic-device <UID>]`
+- `mika-recorder record --source mic|system|both --out-dir <absolute-path> [--rotate-seconds 60] [--synthetic <sine|silence>] [--synthetic-hz 440] [--duration <seconds>] [--mic-device <UID>] [--mic-suspended] [--exclude-bundle-id <ID>] [--exclude-bundle-prefix <prefix>]`
   - `--out-dir` must be an existing absolute directory. The helper opens it
     at startup and rejects a symbolic link as its final path component. Python
     creates and passes `audio/<session-id>/`.
@@ -67,6 +67,61 @@ Target: Apple Silicon, macOS 14.2 or later (`platforms: [.macOS("14.2")]`).
     Pinning an aggregate device is an `error`, whatever its input channels (none,
     or unreadable), when it is hidden, and including the helper's own private
     aggregate (see "Microphone selection").
+
+### System audio exclusions
+
+Python expands the media preset and any custom IDs into repeatable
+`--exclude-bundle-id` and `--exclude-bundle-prefix` arguments. The helper matches
+case-insensitively, always excludes itself, and refreshes its tap when the
+Core Audio process list changes. It retries every three seconds. A previously
+excluded process stays excluded while its bundle ID is unavailable. The
+`exclusion_update_failed` warning means exclusions may be incomplete.
+
+## Microphone control
+
+Keep stdin open. EOF and a version 1 `stop` request both finalize the recording.
+Each command is a single UTF-8 JSON line, up to 4096 bytes before the newline.
+Omitting `v` selects version 1. Unknown versions and malformed lines are ignored.
+
+```json
+{"v":1,"cmd":"suspend_mic","request_id":"example"}
+{"v":1,"cmd":"stop"}
+```
+
+With `--source both`, `suspend_mic` releases microphone IO and cancels pending
+reopens. The system tap continues. Digital silence on the 16 kHz mono PCM16
+microphone track follows the host clock. `--mic-suspended` skips microphone
+authorization, selection and IO from startup. Other sources reject the flag
+and answer suspension requests with `failed`.
+
+```json
+{"v":1,"event":"mic_state","state":"suspended","request_id":"example"}
+```
+
+The helper reports `active` or `suspended` after `ready` for a microphone track.
+A request ID is optional (up to 128 UTF-8 bytes) and is null on unsolicited
+events. An unconfirmed release reports `failed` and ends capture with an error.
+
+### Managed recording
+
+`mika record --managed` accepts the same stdin commands and also
+`{"v":1,"cmd":"override_yield","request_id":"resume"}`. Suspension requests may
+include a short `reason`. Managed `mic_state` events include `session_id` and
+`yield_reason`. An override takes priority until the next clear answer. To
+resume, Python checks the microphone, finalizes the session and starts another
+with microphone IO. If the input is unavailable, system audio continues with a
+silent mic track. For a restart, including a daily split, `capture_ended` carries
+`restarting:true` and the same managed stream receives another `starting` and
+`ready`. The database and status schema versions are unchanged.
+
+For `both`, an optional `[record]` setting `yield_check_command` is a local argv
+array executed directly without a shell or stdin. Its stdout must contain a
+JSON object such as `{"yield":true,"reason":"busy"}` (4096 bytes maximum).
+The reason is optional and visible in local status. Python polls at startup
+and then every `yield_poll_seconds` (default 30). A true answer requests
+suspension. Resuming takes `yield_resume_confirmations` consecutive false answers
+(default 3). A nonzero exit, malformed output or three-second timeout preserves
+the current microphone state and resets the confirmation count.
 
 ## Microphone selection
 
@@ -135,7 +190,7 @@ What qualifies:
 
 ### Starting capture
 
-After microphone authorization, the helper chooses the microphone and reads its
+When starting with an active mic, after authorization the helper chooses the microphone and reads its
 input layout before starting any audio IO. Only an unreadable device list
 (including the failed UID lookup above) is retried, about every 100 ms for up to
 five seconds. The helper checks the deadline before each attempt, including
@@ -150,7 +205,7 @@ directly. Its UID, transport, input channel count, sample rate, stream IDs and
 formats must still match, and the device must still qualify for the chosen use.
 
 Only after all requested inputs start and pass their checks does the helper emit
-`ready`, followed by any `mic_fallback` warning and the normal recording loop.
+`ready`, followed by the microphone state and any `mic_fallback` warning and the normal recording loop.
 If a check fails, the helper discards the unverified microphone capture, stops
 the inputs and finalizes available system audio before reporting `error`.
 It emits no `ready` for a failed start.
@@ -263,7 +318,8 @@ Stdout uses JSON Lines, with one event per line and an immediate flush.
   in fractional Unix seconds. The filename and event share the same rounded
   Unix millisecond.
 - `{"event":"warning","track":"system","code":"silent","message":"..."}`
-  The warning codes are:
+  Warning codes include the following.
+  - `exclusion_update_failed` indicates that system audio exclusions may be incomplete.
   - `device_changed`: the helper detected a configuration change and will
     try to reopen the input. A temporarily unusable sample rate or channel
     count triggers retries about every 100 ms for up to five seconds while

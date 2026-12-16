@@ -1,7 +1,19 @@
+import CoreAudio
 import Foundation
 import Observation
 
 public enum Phase: Sendable { case idle, checking, starting, recording, stopping, saving }
+
+public struct RetentionChange: Equatable {
+  public let current: Int
+  public let days: Int
+  public var shortens: Bool { days > 0 && (current == 0 || days < current) }
+
+  public init(current: Int, days: Int) {
+    self.current = current
+    self.days = days
+  }
+}
 
 @MainActor @Observable public final class MenuModel {
   public private(set) var configuration: Configuration
@@ -20,7 +32,44 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
   public private(set) var working = false
   public private(set) var quitting = false
   public private(set) var visible = false
-  public var selected: Source = .mic
+  private var policy: AlwaysOnPolicy
+  public var selected: Source {
+    get { policy.source }
+    set { if canQuit && !viewOnly && !paused { policy.source = newValue } }
+  }
+  public var alwaysOn: Bool {
+    get { policy.enabled }
+    set {
+      guard !viewOnly, policy.enabled != newValue else { return }
+      policy.enabled = newValue
+      if newValue {
+        resumeIfDue()
+      } else if startingAutomatically && (phase == .checking || phase == .starting) {
+        stopCapture()
+      }
+    }
+  }
+  public var manuallyStopped: Bool { policy.manuallyStopped }
+  public var autoResumeBlocked: Bool { policy.blocked && policy.enabled }
+  public var paused: Bool { phase == .idle && policy.pauseUntil != nil && !viewOnly }
+  public private(set) var remaining = 0
+  public private(set) var savingRetention = false
+  public private(set) var retentionError: String?
+  public private(set) var overridePending = false
+  private var micState: Event.MicState?
+  private var micReason: String?
+  private var currentRecording: Recording? {
+    guard let recording = status?.recording else { return nil }
+    return phase == .idle || recording.sessionId == session ? recording : nil
+  }
+  public var micSuspended: Bool {
+    if let micState { return micState == .suspended }
+    return currentRecording?.micSuspended == true
+  }
+  public var yieldReason: String? {
+    guard micSuspended else { return nil }
+    return micState == nil ? currentRecording?.yieldReason : micReason
+  }
   private var preferredUID = ""
   public var preference: String {
     get { preferredUID }
@@ -53,11 +102,11 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
   }
 
   public var canStart: Bool {
-    !viewOnly && phase == .idle && !quitting && !sleeping && !working
+    !viewOnly && canQuit && !quitting && !sleeping
       && status?.permitsStart == true
   }
   public var canStop: Bool { !viewOnly && [.checking, .starting, .recording].contains(phase) }
-  public var canQuit: Bool { phase == .idle && !working }
+  public var canQuit: Bool { phase == .idle && !working && !savingRetention }
   public var hasProblem: Bool {
     message != nil || warning != nil || status == nil || status?.setup != .ready
       || status?.recording.state == .unknown || (status?.failedChunks ?? 0) > 0
@@ -66,6 +115,8 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
 
   private let runner: any Runner
   private let now: @MainActor () -> TimeInterval
+  private let wallTime: @MainActor () -> TimeInterval
+  private let defaults: UserDefaults?
   private var readyTime: TimeInterval?
   private var stopTime: TimeInterval?
   private var sleeping = false
@@ -76,25 +127,36 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
   private var pending = false
   private var needsDevices = false
   private var session: Int?
+  private var sessionReady = false
   private var input: Pipe?
   private var lines = Lines()
   private var ended = false
+  private var requestedStop = false
+  private var startingAutomatically = false
+  private static let micSwitchFailure = "マイクの切り替えができませんでした"
 
-  public convenience init(configuration: Configuration) {
+  public convenience init(configuration: Configuration, defaults: UserDefaults = .standard) {
     self.init(
       configuration: configuration, runner: ProcessRunner(),
       forcedViewOnly: Configuration.forcesViewOnly(ProcessInfo.processInfo.environment),
+      defaults: defaults,
       now: { ProcessInfo.processInfo.systemUptime })
   }
 
   init(
     configuration: Configuration, runner: any Runner, forcedViewOnly: Bool = false,
+    defaults: UserDefaults? = nil,
+    wallTime: @escaping @MainActor () -> TimeInterval = { Date().timeIntervalSince1970 },
     now: @escaping @MainActor () -> TimeInterval
   ) {
     self.forcedViewOnly = forcedViewOnly
     self.configuration = configuration
     self.runner = runner
     self.now = now
+    self.wallTime = wallTime
+    self.defaults = defaults
+    policy = AlwaysOnPolicy(defaults: defaults)
+    updateRemaining()
   }
 
   private func invalidate() {
@@ -109,6 +171,7 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
     invalidate()
     setPreviewExpanded(false)
     configuration = value
+    retentionError = nil
     checkedConnection = false
     status = nil
     devices = nil
@@ -126,23 +189,46 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
 
   public func sleep() {
     sleeping = true
-    stop()
+    stopCapture()
   }
 
   public func wake() {
     sleeping = false
-    refresh(devices: visible)
+    updateRemaining()
+    if !resumeIfDue() { refresh(devices: visible) }
   }
 
   public func requestQuit() {
     quitting = true
-    stop()
+    stopCapture()
+  }
+
+  private func updateRemaining() {
+    guard let until = policy.pauseUntil else { return }
+    remaining = Int(max(0, until - wallTime()).rounded(.up))
+  }
+
+  @discardableResult
+  private func resumeIfDue() -> Bool {
+    guard canQuit, !quitting, !sleeping, policy.due(at: wallTime()) else { return false }
+    if viewOnly || configuration.executable.isEmpty {
+      fail(viewOnly ? "閲覧専用のため自動録音できません" : "Mika 本体の接続を確認してください", permanent: true)
+      return false
+    }
+    if selected == .both && defaults?.bool(forKey: "meetingConfirmed") == false {
+      fail("Mac の音を含めるには「録音開始」で同意を確認してください", permanent: true)
+      return false
+    }
+    beginCheck(automatic: policy.pauseUntil == nil)
+    return true
   }
 
   public func tick() {
     if let readyTime { elapsed = max(0, Int(now() - readyTime)) }
     if let stopTime, now() - stopTime > 30 { message = "保存処理を待っています" }
     guard !sleeping && !quitting else { return }
+    updateRemaining()
+    if resumeIfDue() { return }
     let busy =
       viewOnly || working || (status?.activeSessions ?? 0) > 0
       || (status?.pendingChunks ?? 0) > 0 || (status?.processingChunks ?? 0) > 0
@@ -153,6 +239,38 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
 
   private func microphoneArgs() -> [String] {
     preference.isEmpty ? [] : ["--mic-device=" + preference]
+  }
+
+  private func fail(_ detail: String, permanent: Bool = false) {
+    let time = wallTime()
+    policy.failed(at: time, permanent: permanent)
+    if let retry = policy.retryAt {
+      message = "\(detail)（\(Int(retry - time))秒後に再試行）"
+    } else {
+      message = detail + (permanent && alwaysOn ? "。自動再開を停止しました" : "")
+    }
+  }
+
+  // Managed v1 reports fatal errors on stderr, including after capture_ended.
+  private func permanentError(_ output: Output?) -> String? {
+    guard let output, output.code != 0 else { return nil }
+    if output.code == 2 { return "Mika 本体のバージョンを確認してください" }
+    let text = String(decoding: output.stderr, as: UTF8.self).lowercased()
+    if ["access was denied", "permission denied", "permission was denied", "not authorized",
+        "operation not permitted", "access restricted", "core audio status \(kAudioDevicePermissionsError)"]
+      .contains(where: text.contains) {
+      return "録音または保存先のアクセス権限を確認してください"
+    }
+    if ["store changed", "store mismatch", "storage mismatch", "replaced or restored",
+        "store_id mismatch", "read-only file system",
+        "is not the one this recording started in", "read-only database", "readonly database",
+        "could not publish recording state"].contains(where: text.contains) {
+      return "録音の保存先が一致しないか、書き込めません。設定を確認してください"
+    }
+    if text.contains("view-only") || text.contains("unverified") {
+      return "この Mac では録音を開始できません。閲覧専用設定と録音状態を確認してください"
+    }
+    return nil
   }
 
   // Coalesce panel, wake and timer requests. A start always queues its own fresh probe.
@@ -188,18 +306,42 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
       guard let output, output.code == 0, var snapshot = try? Status.parse(output.stdout) else {
         status = nil
         devices = nil
-        if phase == .checking { cancelCheck() }
+        if phase == .checking {
+          cancelCheck()
+          if let reason = permanentError(output) {
+            fail(reason, permanent: true)
+          } else {
+            fail("Mika 本体の状態を確認できません")
+          }
+        }
         return
       }
       if panel != panelVersion || !previewExpanded { snapshot.recentSegments = [] }
       status = snapshot
       if listing { devices = snapshot.devices }
       if phase == .checking && listing {
-        guard !viewOnly, snapshot.permitsStart,
-          let mic = devices?.mic, preference.isEmpty || preference == mic.uid
-        else {
+        guard !viewOnly, snapshot.permitsStart else {
           cancelCheck()
-          message = "開始できません。録音状態とマイク候補を確認してください。"
+          let denied = snapshot.setup == .missing
+            || ([.idle, .external].contains(snapshot.recording.state)
+              && snapshot.localRecordingAllowed != true)
+          let unverified = snapshot.recording.state == .unknown
+            && snapshot.warnings.contains { $0.code == "session_unverified" }
+          if denied || unverified {
+            fail("この Mac での録音が許可されていません。録音状態と保存先を確認してください", permanent: true)
+          } else {
+            fail("ほかの録音が終了するのを待っています")
+          }
+          return
+        }
+        // The managed CLI checks yield before opening a microphone. It can start
+        // both tracks with a silent mic even if there is no current candidate.
+        let canYield = source == .both && snapshot.recording.micSuspended == false
+          && snapshot.localRecordingAllowed == true && devices != nil && devices?.mic == nil
+        let matchingMic = devices?.mic.map { preference.isEmpty || preference == $0.uid } ?? false
+        guard matchingMic || canYield else {
+          cancelCheck()
+          fail("使用できるマイクがありません")
           return
         }
         launch(token: token)
@@ -208,8 +350,14 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
   }
 
   public func start() {
-    guard canStart, selected == .mic || selected == .both else { return }
+    guard canStart else { return }
+    policy.startManually()
+    beginCheck(automatic: false)
+  }
+
+  private func beginCheck(automatic: Bool) {
     invalidate()
+    startingAutomatically = automatic
     source = selected
     phase = .checking
     elapsed = 0
@@ -224,27 +372,56 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
 
   public func stop() {
     guard canStop else { return }
+    policy.stopManually()
+    stopCapture()
+  }
+
+  public func pause(_ duration: PauseDuration) {
+    guard phase == .recording, !viewOnly else { return }
+    let deadline = duration.deadline(from: Date(timeIntervalSince1970: wallTime()))
+    policy.pause(until: deadline.timeIntervalSince1970)
+    updateRemaining()
+    stopCapture()
+  }
+
+  private func stopCapture() {
+    guard canStop else { return }
     if phase == .checking {
       cancelCheck()
       return
     }
+    requestedStop = true
     phase = .stopping
     stopTime = now()
     try? input?.fileHandleForWriting.close()
+  }
+
+  public func overrideYield() {
+    guard !viewOnly, phase == .recording, source == .both, micSuspended,
+      !overridePending, let writer = input?.fileHandleForWriting else { return }
+    do {
+      try writer.write(contentsOf: Data("{\"v\":1,\"cmd\":\"override_yield\"}\n".utf8))
+      overridePending = true
+    } catch {
+      warning = "マイクの再開を要求できませんでした"
+    }
   }
 
   private func launch(token: Int) {
     guard let source else { return }
     let pipe = Pipe()
     // Neither a status probe nor a worker may keep this writer alive after our death.
-    guard fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC) != -1 else {
+    let fd = pipe.fileHandleForWriting.fileDescriptor
+    guard fcntl(fd, F_SETFD, FD_CLOEXEC) != -1, fcntl(fd, F_SETNOSIGPIPE, 1) != -1 else {
       cancelCheck()
-      message = "録音の準備ができませんでした"
+      fail("録音の準備ができませんでした")
       return
     }
     input = pipe
     session = nil
+    sessionReady = false
     ended = false
+    requestedStop = false
     lines = Lines()
     phase = .starting
     let args = ["record", "--managed", "--source", source.rawValue] + microphoneArgs()
@@ -255,22 +432,31 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
       }
       guard token == generation else { return }
       generation += 1
-      let cancelledBeforeReady = phase == .stopping && readyTime == nil
+      let cancelledBeforeReady = requestedStop && !sessionReady
       readyTime = nil
       stopTime = nil
       input = nil
+      session = nil
+      micState = nil
+      micReason = nil
+      overridePending = false
       self.source = nil
       phase = .idle
-      switch result?.code {
-      case 0:
-        message =
-          !lines.complete || (!cancelledBeforeReady && !ended)
-          ? "録音の終了を確認できませんでした" : nil
-      case 2: message = "Mika 本体のバージョンを確認してください"
-      case 3: message = "音声は保存済みです。文字起こしに残件または失敗があります"
-      default: message = "録音または保存を確認できませんでした。診断を確認してください"
+      if let reason = permanentError(result) {
+        fail(reason, permanent: true)
+      } else if result?.code == 3 {
+        let note = "音声は保存済みです。文字起こしに残件または失敗があります"
+        if requestedStop { message = note } else { fail(note) }
+      } else if result?.code != 0 {
+        fail("録音または保存を確認できませんでした。診断を確認してください")
+      } else if !lines.complete || (!cancelledBeforeReady && !ended) {
+        fail("録音の終了を確認できませんでした")
+      } else if !requestedStop {
+        fail("録音が終了しました")
+      } else {
+        message = nil
       }
-      refresh()
+      if !resumeIfDue() { refresh() }
     }
   }
 
@@ -285,19 +471,41 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
           guard session == nil, let id = e.sessionId, id > 0, e.source == source
           else { throw ProtocolError.invalid }
           session = id
+          sessionReady = false
         case .ready:
           guard session != nil, e.sessionId == session, e.source == source, e.readyAt != nil
           else { throw ProtocolError.invalid }
+          sessionReady = true
           if phase == .starting {
             phase = .recording
             readyTime = now()
+            policy.ready()
+          }
+        case .mic_state:
+          guard session != nil, e.sessionId == session, let state = e.state
+          else { throw ProtocolError.invalid }
+          overridePending = false
+          if state == .failed {
+            warning = Self.micSwitchFailure
+          } else {
+            if state == .active && warning == Self.micSwitchFailure { warning = nil }
+            micState = state
+            micReason = state == .suspended ? e.yieldReason : nil
           }
         case .warning:
           guard let code = e.code, let description = e.message else { throw ProtocolError.invalid }
           warning = description
-          if code == "mic_fallback" && !preference.isEmpty { stop() }
+          if code == "mic_fallback" && !preference.isEmpty {
+            stopCapture()
+            fail("指定マイクが利用できません")
+          }
         case .capture_ended:
           guard session != nil, e.sessionId == session else { throw ProtocolError.invalid }
+          if e.restarting == true {
+            session = nil
+            sessionReady = false
+            continue
+          }
           ended = true
           phase = .saving
           readyTime = nil
@@ -306,7 +514,26 @@ public enum Phase: Sendable { case idle, checking, starting, recording, stopping
       }
     } catch {
       warning = "録音状態を確認できないため停止します"
-      stop()
+      stopCapture()
+      fail("録音状態の形式を確認できません", permanent: true)
+    }
+  }
+
+  public func setRetention(_ change: RetentionChange, confirmed: Bool = false) {
+    guard !viewOnly, !quitting, !savingRetention, change.days >= 0,
+      change.current == status?.audioRetentionDays, change.days != change.current,
+      !change.shortens || confirmed else { return }
+    retentionError = nil
+    savingRetention = true
+    let args = ["set-retention", String(change.days), "--expected-days", String(change.current)]
+      + (change.shortens ? ["--confirm-shortening"] : [])
+    Task {
+      let output = try? await runner.run(configuration, args, input: nil, receive: nil)
+      savingRetention = false
+      if output?.code != 0 {
+        retentionError = "保持期間を保存できませんでした。最新の設定と書き込み権限を確認してください。"
+      }
+      refresh()
     }
   }
 

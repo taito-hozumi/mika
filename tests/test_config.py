@@ -310,3 +310,53 @@ def test_default_config_explains_that_asr_model_is_a_label(tmp_path):
         "# A label shown by 'mika doctor'. It does not choose the model; model_path does." in text
     )
     assert load_config({"HOME": str(tmp_path), "MIKA_CONFIG": str(path)}).asr.model_path == ""
+
+
+def test_record_control_defaults_and_roundtrip():
+    import tomllib
+
+    from mika.config import default_toml
+
+    config = load_config()
+    settings = config.record
+    assert settings.exclude_media_apps and settings.exclude_bundle_ids == []
+    assert settings.exclude_bundle_prefixes == [] and settings.yield_check_command == []
+    assert (settings.yield_poll_seconds, settings.yield_resume_confirmations) == (30, 3)
+    assert settings.daily_split_hour is None
+    assert "daily_split_hour" not in tomllib.loads(default_toml(config))["record"]
+    config.config_path.parent.mkdir(parents=True)
+    config.config_path.write_text(
+        '[record]\nexclude_media_apps = false\nexclude_bundle_ids = ["example.Music"]\n'
+        'exclude_bundle_prefixes = ["example.helper."]\nyield_check_command = ["check", "-q"]\n'
+        "yield_poll_seconds = 1\nyield_resume_confirmations = 2\ndaily_split_hour = 0\n"
+    )
+    settings = load_config().record
+    assert not settings.exclude_media_apps and settings.exclude_bundle_ids == ["example.Music"]
+    assert settings.exclude_bundle_prefixes == ["example.helper."]
+    assert settings.yield_check_command == ["check", "-q"]
+    assert (settings.yield_poll_seconds, settings.yield_resume_confirmations) == (1, 2)
+    assert settings.daily_split_hour == 0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "exclude_media_apps = 0",
+        'exclude_bundle_ids = [" "]',
+        'exclude_bundle_prefixes = [""]',
+        'yield_check_command = "check"',
+        'yield_check_command = ["check", false]',
+        'yield_check_command = [""]',
+        "yield_poll_seconds = 0",
+        "yield_resume_confirmations = -1",
+        "daily_split_hour = 24",
+        "daily_split_hour = -1",
+        "daily_split_hour = true",
+    ],
+)
+def test_invalid_record_control_settings(bad):
+    path = load_config().config_path
+    path.parent.mkdir(parents=True)
+    path.write_text("[record]\n" + bad)
+    with pytest.raises(ConfigError):
+        load_config()

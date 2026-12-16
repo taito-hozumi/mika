@@ -6,7 +6,7 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
@@ -46,6 +46,13 @@ class Record:
     # (MIKA_RECORDER, when set, overrides this value).
     helper_path: str = ""
     transcribe: bool = True
+    exclude_media_apps: bool = True
+    exclude_bundle_ids: list[str] = field(default_factory=list)
+    exclude_bundle_prefixes: list[str] = field(default_factory=list)
+    yield_check_command: list[str] = field(default_factory=list)
+    yield_poll_seconds: int = 30
+    yield_resume_confirmations: int = 3
+    daily_split_hour: int | None = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +155,20 @@ _ENV_FIELDS = {
 
 def _value(name, value, default):
     expected = type(default)
+    if name == "record.daily_split_hour":
+        if type(value) is not int or not 0 <= value <= 23:
+            raise ConfigError(f"{name}: expected an integer from 0 to 23")
+        return value
+    if name in ("record.yield_poll_seconds", "record.yield_resume_confirmations"):
+        if type(value) is not int or value < 1:
+            raise ConfigError(f"{name}: expected a positive integer")
+        return value
+    if name == "record.yield_check_command":
+        if not isinstance(value, list) or not all(
+            isinstance(arg, str) and arg.strip() and "\x00" not in arg for arg in value
+        ):
+            raise ConfigError(f"{name}: expected an array of non-empty command arguments")
+        return list(value)
     if name == "context.exclude_title_patterns":
         if (
             not isinstance(value, list)
@@ -163,7 +184,12 @@ def _value(name, value, default):
         except (re.error, OverflowError, RecursionError):
             raise ConfigError(f"{name}: invalid regular expression") from None
         return tuple(value)
-    if name in ("context.exclude_bundle_ids", "context.title_allow_bundle_ids"):
+    if name in (
+        "context.exclude_bundle_ids",
+        "context.title_allow_bundle_ids",
+        "record.exclude_bundle_ids",
+        "record.exclude_bundle_prefixes",
+    ):
         if (
             not isinstance(value, list)
             or len(value) > 32
@@ -173,6 +199,8 @@ def _value(name, value, default):
             )
         ):
             raise ConfigError(f"{name}: expected up to 32 bundle identifiers")
+        if name.startswith("record."):
+            return list(value)
         return tuple(item.lower() for item in value)
     if expected is tuple:
         if not isinstance(value, list) or not all(
@@ -294,8 +322,8 @@ def parse_config(raw: dict, env: Mapping[str, str]) -> Config:
     home = Path(env["HOME"]) if env.get("HOME") else Path.home()
     defaults = Config(config_path, data_dir)
     values = {"audio_retention_days": defaults.audio_retention_days}
-    for section, schema in _SECTIONS.items():
-        values[section] = {item.name: item.default for item in fields(schema)}
+    for section in _SECTIONS:
+        values[section] = asdict(getattr(defaults, section))
 
     for key, item in raw.items():
         if key not in values:
@@ -359,6 +387,9 @@ def parse_config(raw: dict, env: Mapping[str, str]) -> Config:
 
 
 _DEFAULT_COMMENTS = {
+    "record.exclude_media_apps": "Exclude dedicated music and video apps from system audio.",
+    "record.yield_check_command": "Optional local argv returning JSON with a boolean yield field.",
+    "record.daily_split_hour": "Optional local hour (0-23) to restart long recordings.",
     "context.mcp_enabled": "Expose app data to MCP clients, which may send them off-device.",
     "context.mcp_titles": "Allow explicit MCP requests for permitted window titles.",
     "context.enabled": "During recording, save front and visible app names and IDs locally.",
@@ -380,7 +411,10 @@ def default_toml(defaults: Config) -> str:
         for key, value in asdict(getattr(defaults, section)).items():
             if comment := _DEFAULT_COMMENTS.get(f"{section}.{key}"):
                 lines.append(f"# {comment}")
-            lines.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
+            if value is None:
+                lines.append(f"# {key} = 0")
+            else:
+                lines.append(f"{key} = {json.dumps(value, ensure_ascii=False)}")
     return "\n".join(lines) + "\n"
 
 

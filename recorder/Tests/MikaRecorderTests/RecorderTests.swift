@@ -18,6 +18,65 @@ final class RecorderTests: XCTestCase {
         try RecordOptions(["--source", "mic", "--out-dir", directory.path, "--rotate-seconds", rotation])
     }
 
+    func testProcessExclusionsFollowCurrentBundleIdentities() throws {
+        try withDirectory { directory in
+            let args = ["--source", "both", "--out-dir", directory.path, "--mic-suspended"]
+            let options = try RecordOptions(args + [
+                "--exclude-bundle-id", "com.apple.Music", "--exclude-bundle-id", "com.spotify.client",
+                "--exclude-bundle-prefix", "com.example.player.helper.",
+            ])
+            XCTAssertTrue(options.micSuspended)
+            let rules = options.exclusions
+            let bundles: [UInt32: String] = [
+                2: "com.apple.music", 3: "com.example.player.helper.audio",
+                4: "com.apple.MusicPlus", 5: "com.google.Chrome", 6: "com.spotify.client",
+            ]
+            let first = rules.resolve(own: 1, processes: [2, 3, 4, 5, 6], previous: []) { bundles[$0] }
+            XCTAssertEqual(first, [1, 2, 3, 6])
+            let second = rules.resolve(own: 1, processes: [2, 3, 6, 7], previous: first) {
+                [2: "", 6: "com.example.meeting", 7: "com.apple.Music"][$0]
+            }
+            XCTAssertEqual(second, [1, 2, 3, 7])
+            XCTAssertEqual(rules.resolve(own: 1, processes: [5], previous: second) { _ in nil }, [1])
+            XCTAssertThrowsError(try RecordOptions(args + ["--exclude-bundle-prefix", ""]))
+            XCTAssertThrowsError(try RecordOptions(args + ["--mic-suspended"]))
+            XCTAssertThrowsError(try RecordOptions(["--source", "mic", "--out-dir", directory.path, "--mic-suspended"]))
+        }
+    }
+
+    func testJSONLinesControlSurvivesPartialAndInvalidLines() {
+        var input = ControlInput()
+        func feed(_ text: String) -> Bool { input.consume(Array(text.utf8)[...]) }
+        XCTAssertFalse(feed("garbage\n{\"v\":9,\"cmd\":\"stop\"}\n"))
+        XCTAssertFalse(feed(String(repeating: "X", count: 4097) + "{\"cmd\":\"stop\"}\n"))
+        XCTAssertFalse(feed("{\"v\":1,\"cmd\":\"suspend_"))
+        XCTAssertTrue(input.takeSuspensions().isEmpty)
+        XCTAssertFalse(feed("mic\",\"request_id\":\"test\"}\n{\"cmd\":\"suspend_mic\"}\n"))
+        XCTAssertEqual(input.takeSuspensions(), ["test", nil])
+        XCTAssertTrue(input.takeSuspensions().isEmpty)
+        XCTAssertTrue(feed("{\"cmd\":\"stop\"}\n"))
+    }
+
+    func testSilenceUsesCumulativeHostFramesAcrossRotations() throws {
+        try withDirectory { directory in
+            var segments: [[String: Any]] = []
+            let writer = TrackWriter(.mic, options: try self.options(directory, "1")) { segments.append($0) }
+            let start = CaptureClock(wallTime: 1234, continuousTime: 100)
+            var silence = MicSilence(clock: start, nextSample: nil)
+            for seconds in [0.000023, 0.0029, 0.76, 1.0, 1.3, 6.25] {
+                try silence.fill(until: 100 + AVAudioTime.hostTime(forSeconds: seconds), writer: writer)
+            }
+            try writer.finish()
+            XCTAssertEqual(segments.compactMap { $0["frames"] as? Int }, [16000,16000,16000,16000,16000,16000,4000])
+            for (index, segment) in segments.enumerated() {
+                XCTAssertEqual(segment["started_at"] as? Double, 1234 + Double(index))
+                let name = try XCTUnwrap(segment["path"] as? String)
+                let pcm = try Data(contentsOf: directory.appendingPathComponent(name)).dropFirst(44)
+                XCTAssertTrue(pcm.allSatisfy { $0 == 0 })
+            }
+        }
+    }
+
     private func push(
         _ channels: [[Float]], into inbox: AudioInbox, interleaved: Bool = false, hostTime: UInt64? = nil
     ) throws {

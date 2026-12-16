@@ -55,7 +55,8 @@ def main():
     assert args[:1] == ["record"], args
     if log := os.environ.get("FAKE_RECORDER_LOG"):
         Path(log).write_text(json.dumps(args))
-    opts = options(args[1:])
+    suspended = "--mic-suspended" in args
+    opts = options([arg for arg in args[1:] if arg != "--mic-suspended"])
     out_dir = Path(opts["--out-dir"])
     assert out_dir.is_absolute() and out_dir.is_dir(), out_dir
     rotate = int(opts.get("--rotate-seconds", "60"))
@@ -113,6 +114,15 @@ def main():
             pass
     version = os.environ.get("FAKE_RECORDER_VERSION", "0.3.0")
     emit({"event": "ready", "version": version, "tracks": tracks, "synthetic": False})
+    if suspended or mode == "control":
+        emit(
+            dict(
+                event="mic_state",
+                v=1,
+                state="suspended" if suspended else "active",
+                request_id=None,
+            )
+        )
     for _ in range(int(os.environ.get("FAKE_RECORDER_SEGMENTS", "1"))):
         for track in tracks:
             finalize(track, rotate * RATE)
@@ -127,8 +137,13 @@ def main():
     deadline = None if duration is None else time.monotonic() + duration
     while not stop and (deadline is None or time.monotonic() < deadline):
         readable, _, _ = select.select([sys.stdin], [], [], 0.05)
-        if readable and not os.read(sys.stdin.fileno(), 1):
-            break
+        if readable:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                break
+            command = json.loads(line)
+            assert command["v"] == 1 and command["cmd"] == "suspend_mic"
+            emit(dict(event="mic_state", v=1, state="suspended", request_id=command["request_id"]))
     final_frames = int(os.environ.get("FAKE_RECORDER_FINAL_FRAMES", str(RATE // 2)))
     for track in tracks:
         if final_frames:

@@ -11,7 +11,7 @@
     <key>CFBundleVersion</key><string>3</string>
     <key>LSMinimumSystemVersion</key><string>14.2</string>
     <key>LSUIElement</key><true/>
-    <key>NSMicrophoneUsageDescription</key><string>開始を押したときだけ、マイクの音声をこの Mac に録音します。</string>
+    <key>NSMicrophoneUsageDescription</key><string>録音開始時、常時録音時、一時停止からの再開時にマイクの音声をこの Mac に保存します。</string>
     <key>NSAudioCaptureUsageDescription</key><string>「マイク＋Macの音」を選んだとき、Mac の再生音を別のトラックに録音します。</string>
 </dict>
 </plist>

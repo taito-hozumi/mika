@@ -543,7 +543,9 @@ def test_files_left_unregistered_keep_the_session_open_for_recovery(helper, monk
     assert "the session stays open" in err
     assert (load_config().data_dir / "run" / "1.state").is_file()
     assert cli.main(["status", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["recording"]["state"] == "unknown"
+    status = json.loads(capsys.readouterr().out)
+    assert status["recording"]["state"] == "idle" and status["local_recording_allowed"]
+    assert status["recoverable_sessions"] == 1 and status["active_sessions"] == 0
     # The next run registers the file once the database is free and closes the session at the
     # end of its last file.
     locked.clear()
@@ -558,17 +560,71 @@ def test_files_left_unregistered_keep_the_session_open_for_recovery(helper, monk
     assert "recovered session 1" in capsys.readouterr().err
 
 
-def test_unrecovered_local_session_without_publication_is_unknown(capsys):
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("torn_state", [False, True])
+def test_status_allows_managed_recovery_without_mutating_store(
+    managed, tmp_path, capsys, external, torn_state
+):
     config = _new_store()
+    if external:
+        ingest.start(config, 10)
     sid, lock, _, _ = recorder._create_session(config)
-    os.close(lock)  # Writer died before publishing run/<id>.state.
-    assert_released(sid)
+    if torn_state:
+        run = config.data_dir / "run"
+        run.mkdir(mode=0o700)
+        (run / f"{sid}.state").touch(mode=0o600)
+    try:
+        assert cli.main(["status", "--json"]) == 0
+        held = json.loads(capsys.readouterr().out)
+        assert held["recording"]["state"] == "unknown" and not held["local_recording_allowed"]
+        assert held["warnings"][0]["code"] == "session_unverified"
+    finally:
+        os.close(lock)  # Writer died before publishing run/<id>.state.
     assert cli.main(["status", "--json"]) == 0
     status = json.loads(capsys.readouterr().out)
-    assert status["recording"]["state"] == "unknown"
-    assert status["recording"]["is_recording"] is None
-    assert status["warnings"][0]["code"] == "session_unverified"
-    assert status["external_active_sessions"] == 0 and not status["local_recording_allowed"]
+    assert status["recording"]["state"] == ("external" if external else "idle")
+    assert status["active_sessions"] == status["external_active_sessions"] == int(external)
+    assert status["recoverable_sessions"] == 1 and status["local_recording_allowed"]
+    assert rows("SELECT ended_at FROM sessions WHERE id=?", sid) == [(None,)]
+    assert_released(sid)
+    # If recovery fails, the insertion check must still refuse a second local session.
+    with pytest.raises(recorder.RecorderError, match="already open") as error:
+        recorder._create_session(config, managed=True)
+    assert "unverified" not in str(error.value)
+    with subprocess.Popen(
+        [*managed, "--duration", "0.1"],
+        env=_subprocess_env(tmp_path),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        assert child.wait(timeout=8) == 0, child.stderr.read()
+        assert b'"ready"' in child.stdout.read()
+    assert rows("SELECT ended_at IS NOT NULL FROM sessions WHERE id=?", sid) == [(1,)]
+    assert rows("SELECT count(*) FROM sessions WHERE ended_at IS NULL") == [(int(external),)]
+
+
+@pytest.mark.parametrize("damage", ["foreign", "symlink", "hardlink", "broken"])
+def test_status_never_allows_unverified_recovery(tmp_path, capsys, damage):
+    config = _new_store()
+    sid, lock, start, _ = recorder._create_session(config)
+    os.close(lock)
+    path = lock_file(sid)
+    if damage == "foreign":
+        path.write_bytes(audio.session_marker(sid, start, "other"))
+    elif damage == "symlink":
+        path.symlink_to(path.rename(tmp_path / "saved"))
+    elif damage == "hardlink":
+        os.link(path, tmp_path / "saved")
+    else:
+        path.write_bytes(b"bad")
+    assert cli.main(["status", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["recording"]["state"] == "unknown" and not status["local_recording_allowed"]
+    assert (
+        status["recoverable_sessions"] == 0
+        and status["warnings"][0]["code"] == "session_unverified"
+    )
 
 
 def test_recovery_skips_live_and_foreign_sessions(tmp_path):
@@ -1320,21 +1376,6 @@ def test_a_start_moved_into_its_directory_is_left_to_session_recovery(monkeypatc
     assert rows("SELECT ended_at IS NOT NULL FROM sessions") == [(1,)]
 
 
-SECOND_START_DIES = """
-import os, sys
-from mika import recorder
-from mika.config import load_config
-started_at = float(sys.argv[1])
-recorder.time.time = lambda: started_at
-real_insert = recorder._insert_session
-def insert(*args):
-    real_insert(*args)
-    os._exit(9)  # the row is committed, nothing else exists yet
-recorder._insert_session = insert
-recorder._create_session(load_config())
-"""
-
-
 def test_an_interrupted_start_closes_only_its_own_session(tmp_path, monkeypatch, write_wav):
     """Two starts with the same start time: recovering the interrupted second one must not
     close the first, which still records and has a file to register."""
@@ -1344,12 +1385,10 @@ def test_an_interrupted_start_closes_only_its_own_session(tmp_path, monkeypatch,
     first, lock, _, _ = recorder._create_session(config)
     session = recorder._Session(config, first, config.audio_dir / str(first), started_at)
     write_wav(session.out_dir / f"mic-{int(started_at * 1000)}-000001.wav", 16_000)
-    result = subprocess.run(
-        [sys.executable, "-c", SECOND_START_DIES, repr(started_at)],
-        env=_subprocess_env(tmp_path),
-        check=False,
-    )
-    assert result.returncode == 9
+    # Reproduce two legacy starts directly. New recorders refuse the second one.
+    second = ingest.start(config, started_at)
+    temp = config.audio_dir / ".recording-99-12345678.lock"
+    temp.write_bytes(audio.session_marker(second, started_at, _store_id(config)))
     assert rows("SELECT id, started_at, ended_at FROM sessions ORDER BY id") == [
         (1, started_at, None),
         (2, started_at, None),
@@ -2195,6 +2234,8 @@ def test_managed_parent_eof_tail_and_live_status(managed, source, tmp_path, caps
                 is_recording=True,
                 source=source,
                 ready_at=events[1]["ready_at"],
+                mic_suspended=False,
+                yield_reason=None,
                 session_id=events[0]["session_id"],
             )
             argv = json.loads((tmp_path / "args").read_text())
@@ -2322,7 +2363,7 @@ def test_managed_private_run_required_normal_cli_still_saves(managed, tmp_path, 
     assert recordings() and not list(outside.iterdir())
 
 
-def test_managed_session_rechecks_for_other_writers(managed, tmp_path):
+def test_managed_session_coexists_with_external_writer(managed, tmp_path):
     sid = ingest.start(load_config(), 10)
     with subprocess.Popen(
         [*managed, "--duration", "0.1"],
@@ -2331,9 +2372,10 @@ def test_managed_session_rechecks_for_other_writers(managed, tmp_path):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ) as child:
-        assert child.wait(timeout=8) == 1 and b"already open" in child.stderr.read()
-        assert not child.stdout.read()
-    assert rows("SELECT id, ended_at FROM sessions") == [(sid, None)]
+        assert child.wait(timeout=8) == 0, child.stderr.read()
+        assert b'"ready"' in child.stdout.read()
+    assert rows("SELECT id FROM sessions WHERE ended_at IS NULL") == [(sid,)]
+    assert len(recordings()) == 2
 
 
 def test_live_requires_matching_locked_intact_inode(managed, capsys):
@@ -2361,7 +2403,7 @@ def test_live_requires_matching_locked_intact_inode(managed, capsys):
             other = db.create_session(conn, 11)
         assert cli.main(["status", "--json"]) == 0
         result = json.loads(capsys.readouterr().out)
-        assert result["active_sessions"] == 2 and result["recording"]["state"] == "unknown"
+        assert result["active_sessions"] == 2 and result["recording"]["state"] == "stopping"
         assert result["external_active_sessions"] == 1 and not result["local_recording_allowed"]
         second = recorder._Session(config, other, config.audio_dir, 11, expect=(store, 11))
         with recorder.ExitStack() as second_stack:
@@ -2505,3 +2547,529 @@ def test_init_record_tail_and_mcp_share_recording_ids(helper, fake_asr, monkeypa
                     assert {item["recording_id"] for item in matches} == ids
 
     anyio.run(query)
+
+
+def test_exclusion_arguments_are_scoped_and_never_exclude_chrome_by_default(tmp_path):
+    from mika.config import Record
+
+    both = recorder.RecordOptions(source="both")
+    argv = recorder.helper_command(Path("helper"), tmp_path, both)
+    assert {
+        "com.apple.Music",
+        "com.amazon.music",
+        "com.amazon.aiv.AIVApp",
+        "com.spotify.client",
+    } <= set(argv)
+    assert not any("chrome" in arg.lower() for arg in argv)
+    assert "--exclude-bundle-prefix" not in argv
+    custom = Record(
+        exclude_media_apps=False,
+        exclude_bundle_ids=["org.example.Player"],
+        exclude_bundle_prefixes=["org.example.helper."],
+    )
+    argv = recorder.helper_command(Path("helper"), tmp_path, both, custom)
+    assert "com.apple.Music" not in argv
+    assert argv[-4:] == [
+        "--exclude-bundle-id",
+        "org.example.Player",
+        "--exclude-bundle-prefix",
+        "org.example.helper.",
+    ]
+    assert "--exclude-bundle-id" not in recorder.helper_command(
+        Path("helper"), tmp_path, recorder.RecordOptions(), custom
+    )
+
+
+def test_broken_or_unrecovered_local_lock_blocks_both_entrypoints(helper, capsys):
+    config = _new_store()
+    external = ingest.start(config, 10)
+    local, lock, _, _ = recorder._create_session(config)
+    try:
+        with pytest.raises(recorder.RecorderError, match="already open"):
+            recorder._create_session(config, managed=True)
+    finally:
+        os.close(lock)
+    lock_file(local).write_bytes(b"broken")
+    for managed in (False, True):
+        with pytest.raises(recorder.RecorderError, match="already open"):
+            recorder._create_session(config, managed=managed)
+    assert cli.main(["status", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["recording"]["state"] == "unknown"
+    assert not status["local_recording_allowed"] and status["external_active_sessions"] == 1
+    assert (
+        cli.main(["record", "--no-transcribe", "--helper", str(helper), "--duration", "0.1"]) == 1
+    )
+    assert rows("SELECT id FROM sessions ORDER BY id") == [(external,), (local,)]
+
+
+def test_start_in_progress_is_never_external(tmp_path, capsys):
+    config = _new_store()
+    _die_while_starting(tmp_path, "row")
+    assert cli.main(["status", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["external_active_sessions"] == 0 and not status["local_recording_allowed"]
+    assert status["recording"]["state"] == "unknown"
+    with pytest.raises(recorder.RecorderError, match="already open"):
+        recorder._create_session(config, managed=True)
+
+
+def test_view_only_blocks_even_with_just_external_sessions(helper, monkeypatch, capsys):
+    config = _new_store()
+    ingest.start(config, 10)
+    monkeypatch.setenv("MIKA_VIEW_ONLY", " YES ")
+    assert cli.main(["status", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["recording"]["state"] == "external" and not status["local_recording_allowed"]
+    assert (
+        cli.main(["record", "--no-transcribe", "--helper", str(helper), "--duration", "0.1"]) == 1
+    )
+    assert rows("SELECT id FROM sessions") == [(1,)]
+
+
+@pytest.mark.parametrize("mode", ["flag", "stdin", "already_suspended"])
+def test_manual_suspension_survives_clear_checks_until_override(mode, monkeypatch):
+    from types import SimpleNamespace
+
+    from mika.config import Record
+
+    control = recorder._Control(Record(yield_check_command=["unused"]))
+    options = recorder.RecordOptions(source="both", mic_suspended=mode == "flag", synthetic="sine")
+    helper = Path("unused")
+    monkeypatch.setattr(control, "mic_event", lambda *args: None)
+    monkeypatch.setattr(control, "check_yield", lambda: recorder.Decision(False))
+    splits = []
+    monkeypatch.setattr(control, "split", splits.append)
+    if mode == "flag":
+        assert control.initial_mic(helper, options)
+    else:
+        if mode == "already_suspended":
+            control.policy.confirm(True, "other")
+        with open(os.devnull, "w") as stream:
+            control.process = SimpleNamespace(stdin=stream)
+            control.commands.put(recorder.Command("suspend_mic", "manual", "busy"))
+            control.tick(helper, options)
+            if mode == "stdin":
+                control.acknowledge(dict(state="suspended", request_id="manual"))
+    if mode == "stdin":
+        control.late_ack = recorder.Command("suspend_mic", "auto", "busy", manual=False)
+        control.acknowledge(dict(state="suspended", request_id="auto"))
+    control.reset_capture()  # daily split
+    control.acknowledge(dict(state="suspended"))
+    for _ in range(6):
+        control.next_check = 0
+        control.tick(helper, options)
+    assert control.policy.suspended and not splits
+    control.commands.put(recorder.Command("override_yield", None, None))
+    control.tick(helper, options)
+    assert splits == ["resume"] and not control.policy.manual
+
+
+@pytest.mark.parametrize("failure", ["open", "mic_unavailable"])
+def test_resume_fallback_backs_off_across_sessions(helper, monkeypatch, failure):
+    from mika.config import Record
+
+    config = _new_store()
+    control = recorder._Control(Record(yield_check_command=["unused"]))
+    control.policy.confirm(True, "busy")
+    options = recorder.RecordOptions(source="both", transcribe=False)
+    monkeypatch.setattr(recorder, "_mic_available", lambda *_: True)
+    monkeypatch.setattr(control, "check_yield", lambda: recorder.Decision(False))
+    now = 1000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    delays = iter([120, 240, 480, 600, 600])
+    failures = 0
+
+    def run(path, out_dir, current, session, control, lock, transcriber):
+        nonlocal now, failures
+        if not current.mic_suspended:
+            assert control.resuming
+            failures += 1
+            if failure == "open":
+                session.helper_error = True
+            else:
+                control.split("mic_unavailable")
+            return
+        control.on_ready(None)
+        control.acknowledge(dict(state="suspended"))
+        if failures:
+            delay = next(delays)
+            assert control.policy.reason == "mic_unavailable"
+            assert control.policy.retry_at == now + delay
+            for _ in range(3):
+                now += 30
+                control.tick(path, current)
+                assert control.restart is None
+            if failures == 5:
+                control.commands.put(recorder.Command("override_yield", None, None))
+                control.tick(path, current)
+                assert control.restart == "resume"
+                control.request_stop()
+                return
+            now = control.policy.retry_at
+        for expected in [None, None, "resume"]:
+            control.tick(path, current)
+            assert control.restart == expected
+
+    monkeypatch.setattr(recorder, "_run_helper", run)
+    assert recorder._record_sessions(config, helper, options, control, worker.build_worker) == 0
+    assert failures == 5
+
+
+@pytest.mark.parametrize("reason", ["null", '"ok"', "42"])
+def test_yield_check_nullable_reason(reason):
+    output = json.dumps({"yield": False, "reason": json.loads(reason)})
+    script = f"print({output!r})"
+    check = recorder.YieldCheck([sys.executable, "-c", script])
+    try:
+        check.process.wait(timeout=2)
+        expected = None if reason == "42" else recorder.Decision(False, json.loads(reason))
+        assert check.poll() == (True, expected)
+    finally:
+        check.close()
+
+
+def test_resume_requires_consecutive_successes_and_respects_override():
+    policy = recorder.YieldPolicy(3)
+    clear, busy = recorder.Decision(False), recorder.Decision(True)
+    assert policy.decide(None) is None and not policy.suspended
+    assert policy.decide(busy) == "suspend_mic"
+    policy.confirm(True, "busy")
+    for interruption in [None, busy]:
+        assert [policy.decide(item) for item in (clear, clear, interruption)] == [None] * 3
+        assert policy.suspended and policy.reason == "busy"
+    assert [policy.decide(clear) for _ in range(3)] == [None, None, "resume"]
+    policy.confirm(False)
+    policy.override = True
+    for answer in (busy, None, busy, clear):
+        assert policy.decide(answer) is None
+    assert policy.decide(busy) == "suspend_mic"
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "print('{\"yield\":1}')",
+        'print("invalid")',
+        'print("x" * 5000)',
+        "print('{\"yield\":true}');exit(2)",
+        "import time; time.sleep(10)",
+    ],
+)
+def test_failed_checks_do_not_change_mic_or_confirm_resume(script, monkeypatch):
+    from mika import record_control
+    from mika.config import Record
+
+    monkeypatch.setattr(record_control, "CHECK_TIMEOUT", 0.4)
+    control = recorder._Control(Record(yield_check_command=[sys.executable, "-c", script]))
+    control.policy.clear_count = 2
+    start = time.monotonic()
+    try:
+        while True:
+            assert control.check_yield() is None
+            if not control.check:
+                break
+            time.sleep(0.01)
+        assert time.monotonic() - start < 3
+        assert not control.policy.suspended and control.policy.clear_count == 0
+    finally:
+        control.cancel_check()
+
+
+@pytest.mark.parametrize("change", ["0", "30", "invalid", "moved"])
+def test_daily_retention_reloads_settings_before_deleting(change, monkeypatch, capsys, tmp_path):
+    config = _new_store()
+    config.config_path.parent.mkdir(parents=True)
+    config.config_path.write_text("audio_retention_days = 10")
+    config = load_config()
+    session = recorder._Session(config, 1, config.audio_dir, expect=(_store_id(config), 0))
+    if change == "moved":
+        monkeypatch.setenv("MIKA_DATA_DIR", str(tmp_path / "other"))
+    else:
+        config.config_path.write_text(f"audio_retention_days = {change}")
+    calls = []
+    for name in ("expire_audio", "sweep_session_dirs"):
+        monkeypatch.setattr(
+            recorder.retention,
+            name,
+            lambda conn, path, days, now, name=name: calls.append((name, path, days)),
+        )
+    recorder._daily_retention(session)
+    if change == "30":
+        assert calls == [
+            (name, config.audio_dir, 30) for name in ("expire_audio", "sweep_session_dirs")
+        ]
+    else:
+        assert not calls
+    if change in ("invalid", "moved"):
+        assert "skipping daily audio retention" in capsys.readouterr().err
+
+
+def test_daily_rollover_restarts_capture_and_runs_retention_once(helper, monkeypatch):
+    from datetime import datetime, timedelta
+
+    config = _new_store()
+    config.config_path.parent.mkdir(parents=True)
+    config.config_path.write_text("audio_retention_days = 10\n[record]\ndaily_split_hour = 3\n")
+    now = datetime.now()
+    split = recorder.DailySplit(3)
+    assert not split.due(now)
+    assert split.due(now + timedelta(days=1))
+    assert not split.due(now) and not split.due(now + timedelta(days=1))
+    assert not recorder.DailySplit(None).due(now + timedelta(days=2))
+    seen = []
+    original = recorder.retention.expire_audio
+
+    def expire(conn, audio_dir, days, when):
+        seen.append(
+            (
+                days,
+                conn.execute("SELECT count(*) FROM sessions WHERE ended_at IS NOT NULL").fetchone()[
+                    0
+                ],
+            )
+        )
+        return original(conn, audio_dir, days, when)
+
+    class Clock:
+        @staticmethod
+        def now():
+            return now + timedelta(days=1)
+
+    monkeypatch.setattr(recorder, "datetime", Clock)
+    monkeypatch.setattr(recorder.retention, "expire_audio", expire)
+    args = [
+        "record",
+        "--helper",
+        str(helper),
+        "--duration",
+        "1.5",
+        "--no-transcribe",
+        "--source",
+        "both",
+        "--mic-suspended",
+    ]
+    assert cli.main(args) == 0
+    assert seen == [(10, 1)]
+    assert rows("SELECT ended_at IS NOT NULL FROM sessions") == [(1,), (1,)]
+    assert rows("SELECT count(DISTINCT session_id) FROM recordings") == [(2,)]
+    assert rows("PRAGMA user_version") == [(6,)]
+
+
+def _event(child, kind, **expected):
+    line = child.stdout.readline()
+    assert line, child.stderr.read() if child.poll() is not None else "event stream closed"
+    event = json.loads(line)
+    assert event["event"] == kind and event["v"] == 1, event
+    assert expected.items() <= event.items(), event
+    return event
+
+
+def test_managed_control_with_mixed_ownership_and_second_writer(managed, tmp_path, capsys):
+    config = load_config()
+    external = ingest.start(config, 10)
+    args = [*managed, "--source", "both", "--duration", "8"]
+    env = _subprocess_env(tmp_path, FAKE_RECORDER_MODE="control", FAKE_RECORDER_SEGMENTS="0")
+    with subprocess.Popen(
+        args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        try:
+            first = _event(child, "starting")["session_id"]
+            _event(child, "ready")
+            _event(child, "mic_state", state="active")
+            assert cli.main(["status", "--json"]) == 0
+            status = json.loads(capsys.readouterr().out)
+            assert status["recording"]["state"] == "recording"
+            assert status["active_sessions"] == 2 and status["external_active_sessions"] == 1
+            assert not status["local_recording_allowed"]
+            for extra in ([], ["--managed"]):
+                rival = subprocess.run(
+                    [*managed[:4], *extra, *managed[5:], "--duration", "0.1"],
+                    env=env,
+                    capture_output=True,
+                    timeout=4,
+                )
+                assert rival.returncode == 1 and b"already open" in rival.stderr
+            child.stdin.write(b'{"v":2,"cmd":"stop"}\n{"v":1,"cmd":"suspend_')
+            child.stdin.flush()
+            child.stdin.write(b'mic","request_id":"a","reason":"busy"}\n')
+            child.stdin.flush()
+            _event(child, "mic_state", request_id="a", state="suspended", yield_reason="busy")
+            assert cli.main(["status", "--json"]) == 0
+            state = json.loads(capsys.readouterr().out)["recording"]
+            assert state["mic_suspended"] and state["yield_reason"] == "busy"
+            child.stdin.write(b'{"cmd":"override_yield","request_id":"b"}\n')
+            child.stdin.flush()
+            _event(child, "capture_ended", session_id=first, restarting=True)
+            second = _event(child, "starting")["session_id"]
+            assert first != second
+            _event(child, "ready", session_id=second)
+            _event(child, "mic_state", request_id="b", state="active", yield_reason=None)
+            child.stdin.write(b'{"cmd":"stop"}\n')
+            child.stdin.flush()
+            _event(child, "capture_ended", session_id=second)
+            child.wait(timeout=5)
+        finally:
+            _, err = child.communicate(timeout=6)
+    assert child.returncode == 0, err
+    assert rows("SELECT id FROM sessions WHERE ended_at IS NULL") == [(external,)]
+    assert rows("SELECT DISTINCT session_id FROM recordings ORDER BY session_id") == [
+        (first,),
+        (second,),
+    ]
+
+
+def test_managed_yield_hook_starts_suspended_then_restarts_after_three_checks(managed, tmp_path):
+    path = load_config().config_path
+    path.parent.mkdir(parents=True)
+    counter = tmp_path / "count"
+    script = (
+        f"from pathlib import Path; import json; p=Path({str(counter)!r}); "
+        "n=int(p.read_text())+1 if p.exists() else 1; p.write_text(str(n)); "
+        "print(json.dumps({'yield':n==1, 'reason':'busy'}))"
+    )
+    command = json.dumps([sys.executable, "-c", script])
+    path.write_text(f"[record]\nyield_check_command={command}\nyield_poll_seconds=1\n")
+    env = _subprocess_env(tmp_path, FAKE_RECORDER_MODE="control", FAKE_RECORDER_SEGMENTS="0")
+    with subprocess.Popen(
+        [*managed, "--source", "both", "--duration", "10"],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        try:
+            _event(child, "starting")
+            _event(child, "ready")
+            _event(child, "mic_state", state="suspended", yield_reason="busy")
+            _event(child, "capture_ended", restarting=True)
+            assert counter.read_text() == "4"
+            _event(child, "starting")
+            _event(child, "ready")
+            _event(child, "mic_state", state="active")
+        finally:
+            _, err = child.communicate(timeout=6)
+    assert child.returncode == 0, err
+    assert rows("SELECT ended_at IS NOT NULL FROM sessions") == [(1,), (1,)]
+
+
+@pytest.mark.parametrize("when", ["probe", "open"])
+def test_override_keeps_system_when_microphone_unavailable(managed, helper, tmp_path, capsys, when):
+    if when == "probe":
+        helper.write_text(helper.read_text().replace("inputs=[], mic=mic", "inputs=[], mic=None"))
+    else:
+        helper.write_text(
+            helper.read_text().replace(
+                '    if mode == "early_exit":',
+                """    if not suspended:
+        emit(dict(v=1, event="mic_state", state="failed", request_id=None))
+        emit(dict(event="error", message="mic unavailable"))
+        return 1
+    if mode == "early_exit":""",
+            )
+        )
+    env = _subprocess_env(tmp_path, FAKE_RECORDER_SEGMENTS="0")
+    args = [*managed, "--source", "both", "--mic-suspended", "--duration", "8"]
+    with subprocess.Popen(
+        args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        try:
+            first = _event(child, "starting")["session_id"]
+            _event(child, "ready")
+            _event(child, "mic_state", state="suspended")
+            child.stdin.write(b'{"cmd":"override_yield","request_id":"resume"}\n')
+            child.stdin.flush()
+            if when == "open":
+                _event(child, "capture_ended", restarting=True)
+                _event(child, "starting")
+            _event(child, "mic_state", state="failed", request_id="resume")
+            if when == "probe":
+                _event(child, "warning", code="mic_unavailable")
+            else:
+                _event(child, "capture_ended", restarting=True)
+                _event(child, "starting")
+                _event(child, "ready")
+                _event(child, "mic_state", state="suspended", yield_reason="mic_unavailable")
+            assert cli.main(["status", "--json"]) == 0
+            state = json.loads(capsys.readouterr().out)["recording"]
+            assert state["state"] == "recording" and state["mic_suspended"]
+            assert (state["session_id"] == first) == (when == "probe")
+        finally:
+            _, err = child.communicate(timeout=6)
+    assert child.returncode == 0, err
+    assert not rows("SELECT id FROM sessions WHERE ended_at IS NULL")
+    assert any(track == "system" for track, _, _ in recordings())
+
+
+@pytest.mark.skipif(
+    not (ROOT / "recorder/.build/release/mika-recorder").is_file(),
+    reason="the Swift recorder is not built",
+)
+def test_managed_real_helper_synthetic_auto_yield_and_manual_override(tmp_path, capsys):
+    import wave
+
+    config = _new_store()
+    config.config_path.parent.mkdir(parents=True, exist_ok=True)
+    marker = tmp_path / "should-yield"
+    script = (
+        f"import json,pathlib; print(json.dumps({{'yield':pathlib.Path({str(marker)!r}).exists(),"
+        "'reason':'playing'}))"
+    )
+    command = json.dumps([sys.executable, "-c", script])
+    config.config_path.write_text(
+        f"[record]\nyield_check_command={command}\nyield_poll_seconds=1\n"
+    )
+    args = [
+        sys.executable,
+        "-m",
+        "mika",
+        "record",
+        "--source",
+        "both",
+        "--synthetic",
+        "sine",
+        "--managed",
+        "--duration",
+        "9",
+        "--no-transcribe",
+        "--helper",
+        str(ROOT / "recorder/.build/release/mika-recorder"),
+    ]
+    with subprocess.Popen(
+        args,
+        env=_subprocess_env(tmp_path),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as child:
+        try:
+            first = _event(child, "starting")["session_id"]
+            _event(child, "ready")
+            _event(child, "mic_state", state="active")
+            marker.touch()
+            _event(child, "mic_state", state="suspended", yield_reason="playing")
+            time.sleep(0.25)
+            child.stdin.write(b'{"cmd":"override_yield","request_id":"take"}\n')
+            child.stdin.flush()
+            _event(child, "capture_ended", restarting=True)
+            second = _event(child, "starting")["session_id"]
+            _event(child, "ready")
+            _event(child, "mic_state", state="active", request_id="take")
+            time.sleep(1.6)
+            assert cli.main(["status", "--json"]) == 0
+            state = json.loads(capsys.readouterr().out)["recording"]
+            assert state["session_id"] == second and not state["mic_suspended"]
+        finally:
+            _, err = child.communicate(timeout=6)
+    assert child.returncode == 0, err
+    assert first != second
+    for sid in (first, second):
+        tracks = {}
+        for track in ("mic", "system"):
+            (file,) = (config.audio_dir / str(sid)).glob(f"{track}-*.wav")
+            with wave.open(str(file), "rb") as wav:
+                assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000, 1, 2)
+                tracks[track] = wav.readframes(wav.getnframes())
+        assert len(tracks["mic"]) == len(tracks["system"])
+        assert any(tracks["mic"][:3200]) and any(tracks["system"][-3200:])
+        assert any(tracks["mic"][-3200:]) == (sid == second)

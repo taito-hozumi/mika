@@ -33,24 +33,27 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, redirect_stdout
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, TypeVar
 
-from mika import __version__, context, db, ingest
+from mika import __version__, context, db, ingest, retention
 from mika.audio import (
     BUSY,
     OWNED,
     RECORDING_LOCK,
     SEGMENT_NAME,
     lock_session_dir,
+    marker_matches,
     open_directory,
     parse_marker,
     read_marker,
     session_marker,
     write_marker,
 )
-from mika.config import Config
+from mika.config import Config, ConfigError, Record, load_config
+from mika.record_control import Command, Commands, DailySplit, Decision, YieldCheck, YieldPolicy
 from mika.storage import mkdir_private
 from mika.transcription import TranscriptionWorker
 from mika.worker import (
@@ -197,6 +200,7 @@ class RecordOptions:
     synthetic: str | None = None
     managed: bool = False
     mic_device: str | None = None
+    mic_suspended: bool = False
 
 
 def _device_valid(device: dict, *, candidate: bool) -> bool:
@@ -250,7 +254,18 @@ def probe_devices(helper: Path, uid: str | None) -> dict | None:
         return None
 
 
-def helper_command(helper: Path, out_dir: Path, options: RecordOptions) -> list[str]:
+MEDIA_BUNDLE_IDS = (
+    "com.apple.Music",
+    "com.apple.TV",
+    "com.amazon.music",
+    "com.amazon.aiv.AIVApp",
+    "com.spotify.client",
+)
+
+
+def helper_command(
+    helper: Path, out_dir: Path, options: RecordOptions, settings: Record | None = None
+) -> list[str]:
     command = [
         str(helper),
         "record",
@@ -261,6 +276,15 @@ def helper_command(helper: Path, out_dir: Path, options: RecordOptions) -> list[
         "--rotate-seconds",
         str(options.rotate_seconds),
     ]
+    if options.source != "mic":
+        settings = settings or Record()
+        preset = MEDIA_BUNDLE_IDS if settings.exclude_media_apps else ()
+        for bundle in dict.fromkeys([*preset, *settings.exclude_bundle_ids]):
+            command += ["--exclude-bundle-id", bundle]
+        for prefix in dict.fromkeys(settings.exclude_bundle_prefixes):
+            command += ["--exclude-bundle-prefix", prefix]
+    if options.mic_suspended:
+        command.append("--mic-suspended")
     if options.mic_device is not None:
         command += ["--mic-device", options.mic_device]
     if options.synthetic:
@@ -597,6 +621,9 @@ class _Session:
                 )
             if self.stop_deadline is None:  # not when a stop came first
                 _info(f"Recording {listed} (session {self.session_id}). Press Ctrl+C to stop.")
+        elif kind == "mic_state":
+            if event.get("state") not in ("active", "suspended", "failed"):
+                return None
         elif kind == "segment":
             self._segment(event)
         elif kind == "warning":
@@ -751,6 +778,7 @@ def _insert_session(
     started_at: float,
     capture: context.Capture | None = None,
     managed: bool = False,
+    expected_store: str | None = None,
 ) -> tuple[int, str | None]:
     """Insert the session row, writing its marker into the locked file before the row commits.
 
@@ -759,15 +787,18 @@ def _insert_session(
     dies before the commit, the row is rolled back and the marker names a session that does
     not exist (or, after the ID is used again, one with another start time).
     """
-    with db.open_db(config.db_path) as conn, conn:
+    with db.open_db(config.db_path, create=not managed and expected_store is None) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        # Another recorder may have started since the menu's last status probe.
-        if (
-            managed
-            and conn.execute("SELECT 1 FROM sessions WHERE ended_at IS NULL LIMIT 1").fetchone()
-        ):
-            raise RecorderError("a recording session is already open")
+        # Recheck under the same write transaction as the INSERT. A committed
+        # local start already has either a temporary or a permanent marker.
         store = db.store_id(conn)
+        if expected_store is not None and expected_store != store:
+            raise RecorderError("the recording store changed between sessions")
+        status, _, recoverable = recording_status(config, conn, starting_lock=lock)
+        if status["state"] == "unknown":
+            raise RecorderError("a local recording session is already open or unverified")
+        if recoverable or status["state"] not in ("external", "idle"):
+            raise RecorderError("a local recording session is already open")
         session_id = db.create_session(conn, started_at)
         if capture:
             try:
@@ -806,7 +837,11 @@ def _same_file(fd: int, name: str, directory: int) -> bool:
 
 
 def _create_session(
-    config: Config, capture: context.Capture | None = None, *, managed: bool = False
+    config: Config,
+    capture: context.Capture | None = None,
+    *,
+    managed: bool = False,
+    expected_store: str | None = None,
 ) -> tuple[int, int, float, str | None]:
     """Open a session with a newly created audio/<id>/; return (id, held lock fd, start, store).
 
@@ -833,7 +868,7 @@ def _create_session(
                 started_at = time.time()
                 session_id, store = _retry_db(
                     lambda started_at=started_at: _insert_session(
-                        config, fd, started_at, capture, managed
+                        config, fd, started_at, capture, managed, expected_store
                     ),
                     time.monotonic() + DB_RETRY_SECONDS,
                 )
@@ -1148,7 +1183,7 @@ def _recovered_end(config: Config, session_id: int, started_at: float) -> float:
     return started_at if end is None else max(started_at, end)
 
 
-# Status locks only this advisory record, never the audio or worker locks.
+# An unlocked publication alone is insufficient evidence for recovery.
 _LIVE_SIZE = 8192
 
 
@@ -1187,7 +1222,13 @@ def _warning(event: dict) -> dict:
 class _Live:
     """One writer, one inode, held only for the capture and registration lifetime."""
 
-    def __init__(self, session: _Session, source: Source, stack: ExitStack):
+    def __init__(
+        self,
+        session: _Session,
+        source: Source,
+        stack: ExitStack,
+        policy: YieldPolicy | None = None,
+    ):
         directory = stack.enter_context(_run_dir(session.config, create=True))
         name = f"{session.session_id}.state"
         try:
@@ -1225,6 +1266,8 @@ class _Live:
             started_at=session.started_at,
             source=source,
             state="starting",
+            mic_suspended=policy.suspended if policy else False,
+            yield_reason=policy.reason if policy else None,
             ready_at=None,
             warnings=[],
         )
@@ -1239,7 +1282,8 @@ class _Live:
             raise OSError("incomplete recording state")
 
 
-def _read_locked(directory: int, name: str) -> dict | None:
+def _read_publication(directory: int, name: str) -> dict | None:
+    """Read a live writer. Only a safely opened, unlocked file can be a crash remnant."""
     fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     try:
         info = os.fstat(fd)
@@ -1248,26 +1292,150 @@ def _read_locked(directory: int, name: str) -> dict | None:
             or info.st_nlink != 1
             or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) != 0o600
-            or info.st_size != _LIVE_SIZE
+            or not _same_file(fd, name, directory)
         ):
+            raise ValueError("unsafe recording state")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            # A crash may have interrupted the very first write. The audio marker,
+            # never the contents of this unlocked file, must prove ownership.
             return None
         record = os.pread(fd, _LIVE_SIZE, 0)
         body = record[8:-40]
         if (
-            len(record) != _LIVE_SIZE
+            info.st_size != _LIVE_SIZE
+            or len(record) != _LIVE_SIZE
             or record[:8] != record[-8:]
             or hashlib.sha256(body).digest() != record[-40:-8]
             or record != os.pread(fd, _LIVE_SIZE, 0)
             or not _same_file(fd, name, directory)
         ):
-            return None
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return json.loads(body)
-        return None  # Crash remnant, no writer.
+            raise ValueError("invalid recording state")
+        data = json.loads(body)
+        if not isinstance(data, dict):
+            raise ValueError("invalid recording state")
+        return data
     finally:
         os.close(fd)
+
+
+def _local_marker(config: Config, session_id: int, *, probe: bool = False) -> dict | None:
+    """Read only. A present but unsafe marker must never look like absence."""
+    parts = (config.audio_dir.name, str(session_id))
+    try:
+        with open_directory(_data_root(config), parts) as directory:
+            fd = os.open(
+                RECORDING_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise OSError("unsafe local recording lock")
+                if probe:
+                    # A helper can outlive its parent. Never infer a crash from a missing
+                    # publication alone. Recovery must take this lock again before writing.
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if not _same_file(fd, RECORDING_LOCK, directory):
+                        raise OSError("replaced local recording lock")
+                marker = parse_marker(read_marker(fd))
+                if marker is None:
+                    raise OSError("invalid local recording lock")
+                return marker
+            finally:
+                os.close(fd)
+    except FileNotFoundError:
+        return None
+
+
+def _pending_starts(config: Config, starting_lock: int | None) -> set[int]:
+    pending = set()
+    try:
+        with open_directory(_data_root(config), (config.audio_dir.name,)) as audio:
+            for entry in os.scandir(audio):
+                if not _TEMP_LOCK.fullmatch(entry.name):
+                    continue
+                if starting_lock is not None and _same_file(starting_lock, entry.name, audio):
+                    continue
+                try:
+                    fd = os.open(
+                        entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=audio
+                    )
+                except FileNotFoundError:
+                    continue  # Moved. Check permanent markers after this scan.
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise OSError("invalid temporary session lock")
+                    marker = parse_marker(read_marker(fd))
+                    if not marker:
+                        raise OSError("unverified session start")
+                    pending.add(marker["session_id"])
+                finally:
+                    os.close(fd)
+    except FileNotFoundError:
+        pass
+    return pending
+
+
+def view_only() -> bool:
+    return os.environ.get("MIKA_VIEW_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def writable_recording_paths(config: Config) -> bool:
+    """Check managed recording destinations without creating or mutating them."""
+    if view_only() or not os.access(config.db_path, os.W_OK):
+        return False
+    if not os.access(config.data_dir, os.W_OK | os.X_OK):
+        return False
+    for path in (config.audio_dir, config.data_dir / "run"):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        if not stat.S_ISDIR(info.st_mode) or not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+            return False
+        if path.name == "run" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+            return False
+    return True
+
+
+def recording_status(
+    config: Config, conn: sqlite3.Connection, *, starting_lock: int | None = None
+) -> tuple[dict, int, int]:
+    """Return live state, external writer count and interrupted session count."""
+    store = db.store_id(conn)
+    local = None
+    external = recoverable = 0
+    try:
+        pending = _pending_starts(config, starting_lock)
+    except OSError:
+        return {"state": "unknown"}, 0, 0
+    uncertain = bool(pending)
+    for sid, start in conn.execute("SELECT id, started_at FROM sessions WHERE ended_at IS NULL"):
+        if sid in pending:
+            continue
+        live = read_live(config, store, sid, start)
+        if live is None:
+            uncertain = True
+        elif live["state"] == "recoverable":
+            recoverable += 1
+        elif live["state"] == "external":
+            external += 1
+        elif local is None:
+            local = live
+        else:
+            uncertain = True
+    if uncertain:
+        return {"state": "unknown"}, external, recoverable
+    if local is not None:
+        return local, external, recoverable
+    if external:
+        return dict(state="external", source="external", is_recording=True), external, recoverable
+    return dict(state="idle", is_recording=False), 0, recoverable
 
 
 def read_live(config: Config, store: str | None, session_id: int, started_at: float) -> dict | None:
@@ -1276,9 +1444,12 @@ def read_live(config: Config, store: str | None, session_id: int, started_at: fl
         return None
     try:
         with _run_dir(config, create=False) as directory:
-            data = _read_locked(directory, f"{session_id}.state")
-        if not isinstance(data, dict):
+            data = _read_publication(directory, f"{session_id}.state")
+        marker = _local_marker(config, session_id, probe=data is None)
+        if marker is not None and not marker_matches(marker, session_id, started_at, store):
             return None
+        if data is None:
+            return {"state": "recoverable"} if marker is not None else None
         if (data["store_id"], data["session_id"], data["started_at"]) != (
             store,
             session_id,
@@ -1296,6 +1467,10 @@ def read_live(config: Config, store: str | None, session_id: int, started_at: fl
             return None
         if (state == "recording" and ready is None) or (state == "starting" and ready is not None):
             return None
+        suspended = data.get("mic_suspended", False)
+        reason = data.get("yield_reason")
+        if type(suspended) is not bool or (reason is not None and not isinstance(reason, str)):
+            return None
         warnings = data["warnings"]
         if (
             not isinstance(warnings, list)
@@ -1310,18 +1485,18 @@ def read_live(config: Config, store: str | None, session_id: int, started_at: fl
             ready_at=ready,
             is_recording=True if state == "recording" else None,
             warnings=warnings,
+            mic_suspended=suspended,
+            yield_reason=reason,
         )
     except FileNotFoundError:
         try:
-            parts = (config.audio_dir.name, str(session_id))
-            with open_directory(_data_root(config), parts) as directory:
-                os.lstat(RECORDING_LOCK, dir_fd=directory)
-        except FileNotFoundError:
-            pass
+            marker = _local_marker(config, session_id, probe=True)
+            if marker is not None:
+                if marker_matches(marker, session_id, started_at, store):
+                    return {"state": "recoverable"}
+                return None
         except OSError:
             return None
-        else:
-            return None  # Local writer, possibly gone before publication or recovery.
         return dict(
             state="external",
             source="external",
@@ -1343,21 +1518,36 @@ class _Control:
     worker lock is never released under it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, settings: Record | None = None) -> None:
+        self.settings = settings or Record()
+        self.policy = YieldPolicy(self.settings.yield_resume_confirmations)
+        self.daily = DailySplit(self.settings.daily_split_hour)
+        self.commands: queue.Queue[Command] = queue.Queue(maxsize=64)
+        self.check: YieldCheck | None = None
+        self.next_check = 0.0
+        self.resume_request: str | None = None
+        self.resuming = False
         self.stop_requested = threading.Event()
-        self.capture: context.Capture | None = None
         self.recording_over = threading.Event()
+        self.events = None
+        self.transcriber: _Transcriber | None = None
+        self.reset_capture()
+
+    def reset_capture(self):
+        self.restart: str | None = None
+        self.pending: Command | None = None
+        self.ack_deadline = 0.0
+        self.late_ack: Command | None = None
+        self.capture: context.Capture | None = None
         self.process: subprocess.Popen[str] | None = None
         self.ready = False
         # The helper got ready before any stop request: the recording really started.
         self.started = False
         self.terminated = False
         self.killer: threading.Timer | None = None
-        self.transcriber: _Transcriber | None = None
         self.session: _Session | None = None
         self.publication = ExitStack()
         self.live: _Live | None = None
-        self.events = None
 
     @contextmanager
     def watch_parent(self, managed: bool):
@@ -1369,9 +1559,21 @@ class _Control:
         poll = select.poll()
         poll.register(fd, select.POLLIN)
 
+        decoder = Commands()
+
         def disconnected(timeout):
             try:
-                return bool(poll.poll(timeout)) and not os.read(fd, 4096)
+                if not poll.poll(timeout):
+                    return False
+                chunk = os.read(fd, 4096)
+                for command in decoder.feed(chunk):
+                    if command.cmd == "stop":
+                        return True
+                    try:
+                        self.commands.put_nowait(command)
+                    except queue.Full:
+                        _warn("too many pending recording commands")
+                return not chunk
             except OSError:
                 return True
 
@@ -1407,6 +1609,7 @@ class _Control:
         if not self.live:
             return
         data = self.live.data
+        data.update(mic_suspended=self.policy.suspended, yield_reason=self.policy.reason)
         if state and state == data["state"]:
             return
         if state:
@@ -1431,6 +1634,158 @@ class _Control:
             if self.events is not None:
                 self.session.failed = True
                 self.request_stop()
+
+    def cancel_check(self):
+        if self.check is not None:
+            self.check.close()
+            self.check = None
+
+    def check_yield(self) -> Decision | None:
+        """Poll a running command. An unfinished check is distinct from failure."""
+        if self.check is None:
+            try:
+                self.check = YieldCheck(self.settings.yield_check_command)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                done, answer = True, None
+        if self.check is not None:
+            done, answer = self.check.poll()
+        if not done:
+            return None
+        self.cancel_check()
+        self.next_check = time.monotonic() + self.settings.yield_poll_seconds
+        if answer is None:
+            self.policy.decide(None)
+            _warn("microphone yield check failed; keeping the current microphone state")
+        return answer
+
+    def initial_mic(self, helper: Path, options: RecordOptions) -> bool:
+        if options.mic_suspended:
+            self.policy.manual = True
+            self.policy.confirm(True, "manual")
+        elif options.source == "both" and self.settings.yield_check_command:
+            while not self.stop_requested.is_set():
+                answer = self.check_yield()
+                if self.check is None:
+                    if answer and answer.give_way:
+                        self.policy.confirm(True, answer.reason)
+                    break
+                self.stop_requested.wait(0.03)
+        if self.stop_requested.is_set():
+            return True
+        if options.managed and options.source != "system" and not self.policy.suspended:
+            return _mic_available(helper, options)
+        return True
+
+    def mic_event(self, state: str, request: str | None):
+        self.publish()
+        self.emit(
+            "mic_state",
+            session_id=self.session.session_id,
+            state=state,
+            request_id=request,
+            yield_reason=self.policy.reason,
+        )
+
+    def acknowledge(self, event: dict):
+        state, request = event["state"], event.get("request_id")
+        if type(event.get("v", 1)) is not int or event.get("v", 1) != 1:
+            return
+        if self.late_ack and request == self.late_ack.request_id and state == "suspended":
+            self.policy.suspended_by(self.late_ack)
+            self.late_ack = None
+            self.mic_event(state, request)
+            return
+        if self.pending and request == self.pending.request_id and state in ("suspended", "failed"):
+            if state == "suspended":
+                self.policy.suspended_by(self.pending)
+            self.pending = None
+            self.mic_event(state, request)
+        elif request is None and not self.pending:
+            if state == "active" and self.policy.suspended:
+                # A helper that ignored the startup flag must never keep the mic.
+                self.session.helper_error = True
+                self.request_stop()
+                return
+            if state != "failed":
+                self.policy.confirm(state == "suspended", self.policy.reason)
+            self.mic_event(state, self.resume_request)
+            self.resume_request = None
+
+    def split(self, reason: str):
+        self.restart = reason
+        self.session.begin_stop()
+        if self.capture:
+            self.capture.stop()
+        self.stop_helper()
+
+    def suspend(self, command: Command):
+        if self.policy.suspended:
+            self.policy.suspended_by(command)
+            self.mic_event("suspended", command.request_id)
+            return
+        line = json.dumps(dict(v=1, cmd="suspend_mic", request_id=command.request_id)) + "\n"
+        try:
+            # Only one small command in flight. No buffered stdin write can
+            # block a signal handler closing the stream.
+            os.write(self.process.stdin.fileno(), line.encode())
+        except (OSError, ValueError):
+            self.mic_event("failed", command.request_id)
+            return
+        self.pending = command
+        self.ack_deadline = time.monotonic() + 5
+
+    def resume(self, helper: Path, options: RecordOptions, request: str | None):
+        if not self.policy.suspended:
+            self.mic_event("active", request)
+        elif _mic_available(helper, options):
+            self.resume_request = request
+            self.split("resume")
+        else:
+            self.mic_event("failed", request)
+            self.publish(warning=_warning(dict(code="mic_unavailable", track="mic")))
+
+    def tick(self, helper: Path, options: RecordOptions):
+        if self.pending:
+            if time.monotonic() >= self.ack_deadline:
+                self.mic_event("failed", self.pending.request_id)
+                self.late_ack, self.pending = self.pending, None
+            return
+        if self.daily.due(datetime.now()):
+            self.split("daily")
+            return
+        try:
+            command = self.commands.get_nowait()
+        except queue.Empty:
+            command = None
+        if command:
+            self.cancel_check()
+            self.next_check = time.monotonic() + self.settings.yield_poll_seconds
+            self.policy.clear_count = 0
+            if options.source != "both":
+                self.mic_event("failed", command.request_id)
+            elif command.cmd == "override_yield":
+                self.policy.manual = False
+                self.policy.override = True
+                self.resume(helper, options, command.request_id)
+            else:
+                self.policy.override = False
+                self.suspend(command)
+            return
+        if (
+            options.source != "both"
+            or self.policy.manual
+            or not self.settings.yield_check_command
+            or time.monotonic() < self.next_check
+        ):
+            return
+        answer = self.check_yield()
+        if answer is None:
+            return
+        action = self.policy.decide(answer)
+        if action == "suspend_mic":
+            self.suspend(Command(action, secrets.token_hex(8), answer.reason, manual=False))
+        elif action == "resume":
+            self.resume(helper, options, None)
 
     def request_stop(self) -> None:
         """Stop the recording: fix the registration budget, then stop the helper."""
@@ -1519,11 +1874,20 @@ class _Control:
         finally:
             if self.killer is not None:
                 self.killer.cancel()
+                self.killer.join()
             if process is not None and process.stdin is not None:
                 try:
                     process.stdin.close()
                 except OSError:
                     pass
+
+
+def _mic_available(helper: Path, options: RecordOptions) -> bool:
+    if options.synthetic is not None:
+        return True
+    devices = probe_devices(helper, options.mic_device)
+    mic = devices and devices["mic"]
+    return bool(mic and (not options.mic_device or mic["uid"] == options.mic_device))
 
 
 def record(
@@ -1533,7 +1897,7 @@ def record(
     *,
     build_worker: Callable[[Config], TranscriptionWorker],
 ) -> int:
-    """Run one recording session; returns the process exit code.
+    """Run one recording, possibly spanning several sessions. Return the process exit code.
 
     0: the audio is saved and registered and transcription had no problem (or is off, not set
     up, or left to a worker that is still running). 1: a recording problem (the helper failed,
@@ -1550,22 +1914,105 @@ def record(
     if problem := audio_dir_problem(config):
         _warn(f"{problem}.")
         return EXIT_RECORDING_PROBLEM
-    control = _Control()
-    with handle_signals(control.on_signal), control.watch_parent(options.managed):
+    if options.mic_suspended and options.source != "both":
+        _warn("microphone suspension requires both tracks")
+        return EXIT_RECORDING_PROBLEM
+    if view_only():
+        _warn("recording is disabled in view-only mode")
+        return EXIT_RECORDING_PROBLEM
+    control = _Control(config.record)
+    with handle_signals(control.on_signal), ExitStack() as stack:
+        stack.callback(control.cancel_check)
+        # Hold the local slot across the close/start gap. The inherited per-session
+        # marker still protects finalization if this process dies.
         mkdir_private(config.audio_dir)
+        directory = stack.enter_context(
+            open_directory(_data_root(config), (config.audio_dir.name,))
+        )
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _warn("a local recording session is already open")
+            return EXIT_RECORDING_PROBLEM
+        watch_during_check = options.managed and bool(config.record.yield_check_command)
+        if watch_during_check:
+            stack.enter_context(control.watch_parent(True))
+            if control.stop_requested.is_set():
+                return EXIT_OK
+        if not control.initial_mic(helper, options):
+            _warn("no matching microphone or unsupported recorder")
+            return EXIT_RECORDING_PROBLEM
+        if not watch_during_check:
+            stack.enter_context(control.watch_parent(options.managed))
         try:
             recover_sessions(config)
         except (OSError, sqlite3.Error) as exc:
             _warn(f"could not check for interrupted sessions: {exc}")
-        if control.stop_requested.is_set():
-            _info("Stopped before the recording started.")
-            return EXIT_OK
+        try:
+            result = _record_sessions(config, helper, options, control, build_worker)
+        finally:
+            control.recording_over.set()
+            control.stop_requested.set()
+            control.cancel_check()
+            fcntl.flock(directory, fcntl.LOCK_UN)
+            if control.transcriber:
+                control.transcriber.finish()
+                if sys.exc_info()[0] is not None:
+                    control.transcriber.stop()
+                    control.transcriber.thread.join()
+        if control.transcriber and _wait_for_transcription(config, control.transcriber):
+            if result == EXIT_OK:
+                return EXIT_TRANSCRIPTION_PROBLEM
+        return result
+
+
+def _daily_retention(session: _Session) -> None:
+    config = session.config
+    try:
+        fresh = load_config()
+    except (ConfigError, OSError):
+        _warn("could not reload configuration; skipping daily audio retention")
+        return
+    if fresh.db_path != config.db_path or fresh.audio_dir != config.audio_dir:
+        _warn("recording paths changed; skipping daily audio retention")
+        return
+    days = fresh.audio_retention_days
+    if not days:
+        return
+    try:
+        with db.open_db(config.db_path, create=False) as conn:
+            if db.store_id(conn) != session.expect[0]:
+                _warn("recording store changed; skipping daily audio retention")
+                return
+            now = time.time()
+            retention.expire_audio(conn, config.audio_dir, days, now)
+            retention.sweep_session_dirs(conn, config.audio_dir, days, now)
+    except (OSError, sqlite3.Error):
+        _warn("could not run daily audio retention")
+
+
+def _record_sessions(
+    config: Config,
+    helper: Path,
+    options: RecordOptions,
+    control: _Control,
+    build_worker: Callable[[Config], TranscriptionWorker],
+) -> int:
+    store = None
+    transcriber = None
+    deadline = None
+    while not control.stop_requested.is_set():
+        duration = options.duration if deadline is None else deadline - time.monotonic()
+        if duration is not None and duration <= 0:
+            break
+        current = replace(options, mic_suspended=control.policy.suspended, duration=duration)
+        control.reset_capture()
         try:
             if config.context.enabled and options.synthetic is None:
                 control.capture = context.Capture(config, _warn)
-            if options.managed or control.capture:
+            if options.managed or control.capture or store is not None:
                 session_id, lock, started_at, store = _create_session(
-                    config, control.capture, managed=options.managed
+                    config, control.capture, managed=options.managed, expected_store=store
                 )
             else:
                 session_id, lock, started_at, store = _create_session(config)
@@ -1582,52 +2029,57 @@ def record(
         control.session = session
         if control.stop_requested.is_set():
             session.begin_stop()
-        transcriber: _Transcriber | None = None
-        completed = False
         try:
             try:
-                control.live = _Live(session, options.source, control.publication)
+                control.live = _Live(session, options.source, control.publication, control.policy)
             except (OSError, ValueError):
                 control.publication.close()
                 _warn("could not publish recording state in private run/ directory")
                 if options.managed:
                     return EXIT_RECORDING_PROBLEM
             control.emit("starting", session_id=session_id, source=options.source)
-            # Checked now, so setup problems show before recording; the thread starts with
-            # the recording (on the helper's ready event), so a recording that never starts
-            # does not start on the queue either.
-            transcriber = _prepare_transcriber(config, options, build_worker, store)
+            if transcriber is None:
+                transcriber = _prepare_transcriber(config, options, build_worker, store)
             if not control.stop_requested.is_set():
-                _run_helper(helper, session.out_dir, options, session, control, lock, transcriber)
-            completed = True
+                if duration is not None and deadline is None:
+                    deadline = time.monotonic() + duration
+                _run_helper(helper, session.out_dir, current, session, control, lock, transcriber)
         finally:
-            # A session whose recording never started holds nothing unless the helper still
-            # finalized a file: remove it again.
+            control.cancel_check()
             control.publish("stopping")
             with control.publication:
                 discarded = _close_session(session, lock, discard_unused=not control.started)
             if discarded and control.stop_requested.is_set():
                 _info("Stopped before the recording started.")
-            if not completed and transcriber is not None and transcriber.thread.is_alive():
-                # An error is on its way out: stop after the chunk in progress, but never
-                # leave a model call running behind the released lock.
-                transcriber.stop()
-                transcriber.finish()
-                transcriber.thread.join()
-        # From here on, Ctrl+C stops waiting for transcription.
-        control.recording_over.set()
-        control.stop_requested.set()
-        transcription_problem = False
-        if control.transcriber is not None:
-            control.transcriber.finish()
-            transcription_problem = _wait_for_transcription(config, control.transcriber)
-        elif transcriber is not None and session.registered and session.mismatch is None:
-            # Stopped before the helper was ready: this recording's files were registered but
-            # never transcribed here (the queue was left alone on purpose).
-            transcription_problem = _report_untranscribed(session)
-    if session.failed or session.helper_error:
-        return EXIT_RECORDING_PROBLEM
-    return EXIT_TRANSCRIPTION_PROBLEM if transcription_problem else EXIT_OK
+        if session.failed:
+            return EXIT_RECORDING_PROBLEM
+        if session.helper_error:
+            if not control.resuming or control.started or control.stop_requested.is_set():
+                return EXIT_RECORDING_PROBLEM
+            # Selection succeeded but the microphone disappeared before IO began.
+            # Retry once without mic IO. Never loop on a system capture failure.
+            _warn("microphone restart failed; continuing with system audio")
+            control.policy.unavailable()
+            control.resuming = False
+            control.resume_request = None
+            continue
+        if not control.restart or control.stop_requested.is_set():
+            if (
+                transcriber
+                and not control.transcriber
+                and session.registered
+                and _report_untranscribed(session)
+            ):
+                return EXIT_TRANSCRIPTION_PROBLEM
+            break
+        control.resuming = control.restart == "resume"
+        if control.resuming:
+            control.policy.confirm(False)
+        elif control.restart == "mic_unavailable":
+            control.policy.unavailable()
+        elif control.restart == "daily":
+            _daily_retention(session)
+    return EXIT_OK
 
 
 def _close_session(session: _Session, lock: int, *, discard_unused: bool = False) -> bool:
@@ -1728,7 +2180,7 @@ def _run_helper(
     """
     try:
         process = subprocess.Popen(
-            helper_command(helper, out_dir, options),
+            helper_command(helper, out_dir, options, session.config.record),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -1764,8 +2216,10 @@ def _run_helper(
                     threading.Thread(target=_expire_context, args=(session,), daemon=True).start()
                 except RuntimeError:
                     _warn("could not start screen context maintenance")
-            if control.stop_requested.is_set():
+            if control.stop_requested.is_set() or control.restart:
                 control.publish("stopping")
+            elif control.started and not session.stopped and not session.helper_error:
+                control.tick(helper, options)
             try:
                 line = lines.get(timeout=0.2)
             except queue.Empty:
@@ -1804,23 +2258,35 @@ def _run_helper(
                         source=options.source,
                         ready_at=ready_at,
                     )
+            elif kind == "mic_state":
+                control.acknowledge(event)
             elif kind == "warning":
                 warning = _warning(event)
-                control.publish(warning=warning)
                 if options.managed and options.mic_device and warning["code"] == "mic_fallback":
-                    control.request_stop()
+                    if control.resuming and not control.restart:
+                        # The pinned device vanished between selection and IO.
+                        control.publish(warning=_warning(dict(code="mic_unavailable", track="mic")))
+                        control.split("mic_unavailable")
+                    else:
+                        control.publish(warning=warning)
+                        control.request_stop()
+                else:
+                    control.publish(warning=warning)
             elif kind in ("error", "stopped"):
                 if control.capture:
                     control.capture.stop()
                 control.publish("stopping")
                 if options.managed and kind == "error":
-                    control.request_stop()
+                    if control.resuming and not control.started:
+                        control.stop_helper()
+                    else:
+                        control.request_stop()
             if session.mismatch is not None and not control.stop_requested.is_set():
                 # The database is not this session's any more (already said): stop recording.
                 control.request_stop()
         control.publish("stopping")
         if options.managed and not session.stopped and process.poll() is None:
-            control.request_stop()
+            control.stop_helper()
         returncode = process.wait()
         if returncode != 0:
             session.helper_error = True
@@ -1832,9 +2298,19 @@ def _run_helper(
         if control.capture:
             control.capture.stop()
         control.shutdown()
-        if options.managed:
-            control.recording_over.set()
-        control.emit("capture_ended", session_id=session.session_id)
+        if (
+            control.resuming
+            and session.helper_error
+            and not control.started
+            and control.resume_request
+        ):
+            control.mic_event("failed", control.resume_request)
+            control.resume_request = None
+        restarting = control.restart or (
+            control.resuming and session.helper_error and not control.started
+        )
+        extra = {"restarting": True} if restarting and not control.stop_requested.is_set() else {}
+        control.emit("capture_ended", session_id=session.session_id, **extra)
 
 
 def _pump(

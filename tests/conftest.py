@@ -25,6 +25,7 @@ def isolated_home(tmp_path, monkeypatch):
         "MIKA_VAD_ENABLED",
         "MIKA_VAD_MODEL_PATH",
         "MIKA_RECORDER",
+        "MIKA_VIEW_ONLY",
         "MIKA_AUDIO_RETENTION_DAYS",
         "MIKA_EMBEDDING_MODEL",
         "MIKA_EMBEDDING_MODEL_PATH",

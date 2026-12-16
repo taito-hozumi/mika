@@ -175,6 +175,9 @@ def record(args: argparse.Namespace) -> int:
 
     config = load_config()
     source = args.source or ("both" if args.system else config.record.source)
+    if args.mic_suspended and source != "both":
+        print("mika record: --mic-suspended requires --source both", file=sys.stderr)
+        return 2
     if source == "system" and args.mic_device is not None:
         print("mika record: --mic-device requires mic or both", file=sys.stderr)
         return 2
@@ -193,12 +196,6 @@ def record(args: argparse.Namespace) -> int:
         # Do not create a store in an unconfigured Finder environment.
         with db.open_db(config.db_path, read_only=True):
             pass
-        if source != "system":
-            devices = recorder.probe_devices(helper, args.mic_device)
-            mic = devices and devices["mic"]
-            if not mic or (args.mic_device and mic["uid"] != args.mic_device):
-                print("mika: no matching microphone or unsupported recorder", file=sys.stderr)
-                return 1
     options = recorder.RecordOptions(
         source=source,
         rotate_seconds=args.rotate_seconds or config.record.rotate_seconds,
@@ -206,6 +203,7 @@ def record(args: argparse.Namespace) -> int:
         duration=args.duration,
         synthetic=args.synthetic,
         managed=args.managed,
+        mic_suspended=args.mic_suspended,
         mic_device=args.mic_device,
     )
     return recorder.record(config, helper, options, build_worker=_build_worker)
@@ -358,10 +356,16 @@ def _status_json(args: argparse.Namespace) -> int:
     config = load_config()
     warnings = []
     recording = dict(
-        state="unknown", is_recording=None, source=None, session_id=None, ready_at=None
+        state="unknown",
+        is_recording=None,
+        source=None,
+        session_id=None,
+        ready_at=None,
+        mic_suspended=False,
+        yield_reason=None,
     )
     counts = db.Status(0, 0, 0, 0, ())
-    external = 0
+    external = recoverable = 0
     last_audio_at = None
     try:
         config.db_path.stat()
@@ -377,22 +381,9 @@ def _status_json(args: argparse.Namespace) -> int:
             last_audio_at = conn.execute(
                 "SELECT MAX(started_at + duration_seconds) FROM recordings"
             ).fetchone()[0]
-            if counts.active_sessions == 0:
-                recording.update(state="idle", is_recording=False)
-            else:
-                store = db.store_id(conn)
-                for session_id, started_at in conn.execute(
-                    "SELECT id, started_at FROM sessions WHERE ended_at IS NULL"
-                ):
-                    live = recorder.read_live(config, store, session_id, started_at)
-                    if live is None:
-                        continue
-                    if live["state"] == "external":
-                        external += 1
-                    # Mixed ownership and multiple local writers remain ambiguous.
-                    if counts.active_sessions == 1 or external == counts.active_sessions:
-                        warnings.extend(live.pop("warnings"))
-                        recording.update(live)
+            live, external, recoverable = recorder.recording_status(config, conn)
+            warnings.extend(live.pop("warnings", []))
+            recording.update(live)
         if recording["state"] == "unknown":
             warnings.append(
                 dict(
@@ -428,9 +419,14 @@ def _status_json(args: argparse.Namespace) -> int:
         config_dir=str(config.config_path.parent),
         transcribe=config.record.transcribe,
         recording=recording,
-        active_sessions=counts.active_sessions,
+        active_sessions=counts.active_sessions - recoverable,
+        recoverable_sessions=recoverable,
         external_active_sessions=external,
-        local_recording_allowed=setup_state == "ready" and counts.active_sessions == 0,
+        local_recording_allowed=(
+            setup_state == "ready"
+            and recording["state"] in ("idle", "external")
+            and recorder.writable_recording_paths(config)
+        ),
         last_audio_at=last_audio_at,
         audio_retention_days=config.audio_retention_days,
         pending_chunks=counts.pending_chunks,
@@ -798,6 +794,7 @@ def main(argv: list[str] | None = None) -> int:
         "show": "show a recording and its transcript",
         "context": "show or clear local screen context",
         "status": "show storage paths and recording status",
+        "set-retention": "set audio retention in days (0 disables automatic deletion)",
         "doctor": "check the local environment",
         "import-agent-logs": "import configured local AI conversation logs",
         "index": "embed transcripts with the local model and write the vector snapshot",
@@ -840,10 +837,17 @@ def main(argv: list[str] | None = None) -> int:
     query.add_argument("--json", action="store_true", help="emit one versioned JSON snapshot")
     query.add_argument("--recent", type=int, choices=range(6))
     query.add_argument("--devices", action="store_true", help="also query microphone candidates")
+    retention = subparsers["set-retention"]
+    retention.add_argument("days", type=int)
+    retention.add_argument("--expected-days", type=int, required=True, help="current retention")
+    retention.add_argument(
+        "--confirm-shortening", action="store_true", help="allow earlier deletion of old audio"
+    )
     rec = subparsers["record"]
     for command in (query, rec):
         command.add_argument("--mic-device", metavar="UID", help="preferred microphone UID")
-    rec.add_argument("--managed", action="store_true", help="JSONL events, stop on stdin EOF")
+    rec.add_argument("--managed", action="store_true", help="JSONL control, stop on stdin EOF")
+    rec.add_argument("--mic-suspended", action="store_true", help="start both with the mic closed")
     rec.add_argument(
         "--source",
         choices=("mic", "system", "both"),
@@ -913,6 +917,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "status" and args.json:
             return _status_json(args)
+        if args.command == "set-retention":
+            from mika import init_config, recorder
+
+            if recorder.view_only():
+                raise ConfigError("Cannot change retention in view-only mode")
+            try:
+                init_config.set_retention(
+                    args.days, args.expected_days, confirm_shortening=args.confirm_shortening
+                )
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
+            return 0
         if args.command == "context":
             return _context_command(args)
         if args.command == "show":

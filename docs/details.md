@@ -119,13 +119,15 @@ chunk counts, and recent transcript segments when the database exists. A
 session can be opened by `mika record` or an integration using `mika.ingest`.
 
 Use `mika status --json --recent 0` for monitoring without transcript text.
-Open sessions without a local state file count toward `external_active_sessions`.
-When all open sessions are external, `recording.state` is `external`. This indicates
-an open session. To check whether audio is still arriving, use `last_audio_at`
-for the latest audio end across the store (Unix seconds, null before any audio)
-and `audio_retention_days` for the retention setting. A stale or damaged state
-file, mixed ownership or multiple local writers give `unknown`. Only a ready store
-with no open sessions reports `local_recording_allowed=true`.
+Open sessions with neither a local state file nor a recording lock count toward
+`external_active_sessions`. With only external sessions, `recording.state` is
+`external`. A single local session takes precedence and can run alongside them.
+`recording.mic_suspended` and `recording.yield_reason` report microphone suspension
+and its optional reason. Stale or damaged locks, unverified sessions and multiple
+local writers give `unknown`. On a ready, writable store in recording mode,
+`local_recording_allowed` is true when idle or when all sessions are external.
+`last_audio_at` gives the latest audio end across the store (Unix seconds, null
+before any audio), and `audio_retention_days` reports the retention setting.
 
 Run `mika` with no arguments to see all commands. `tail`, `list` and
 `show <id>` read transcripts once recordings exist; on a new store `tail`
@@ -182,6 +184,23 @@ rotate_seconds = 60  # finish a WAV file every N seconds
 helper_path = ""     # empty looks for mika-recorder as described below
 transcribe = true    # transcribe while recording
 ```
+
+Rebuild the helper from the same checkout. By default system audio excludes
+Apple Music, Apple TV, Amazon Music, Prime Video and Spotify. Chrome remains
+audible for web meetings. Set `record.exclude_media_apps = false` to disable the
+preset. Add exact bundle IDs or helper prefixes with `exclude_bundle_ids` and
+`exclude_bundle_prefixes`. Process detection can lag, so some audio may slip through.
+
+With `--source both`, pass `--mic-suspended` to start with the microphone closed.
+An optional `yield_check_command` can request suspension at startup and while
+recording. Use a trusted local command and keep secrets out of its reason field.
+See [Microphone control](../recorder/PROTOCOL.md#microphone-control) for the JSONL
+interface, polling and restart behavior.
+
+To close and restart sessions daily and check audio retention, set
+`record.daily_split_hour` to a local hour from 0 to 23. Omit it to disable daily
+splits. The retention period remains separate. For ten days set the top-level
+`audio_retention_days = 10`.
 
 Run `mika doctor` to check the paths. As with the search models, relative paths
 in TOML are resolved from the configuration file's directory, relative paths in
@@ -797,6 +816,13 @@ source = "mic"
 rotate_seconds = 60
 helper_path = ""
 transcribe = true
+exclude_media_apps = true
+exclude_bundle_ids = []
+exclude_bundle_prefixes = []
+yield_check_command = []
+yield_poll_seconds = 30
+yield_resume_confirmations = 3
+# daily_split_hour = 0
 
 [search]
 embedding_model = "ruri-v3-30m"

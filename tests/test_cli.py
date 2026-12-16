@@ -73,6 +73,71 @@ def test_status_missing_creates_nothing(tmp_path, capsys):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("old,new", [(0, 30), (30, 14), (7, 10), (10, 0)])
+def test_set_retention_preserves_private_toml_and_checks_confirmation(old, new, capsys):
+    path = load_config().config_path
+    path.parent.mkdir()
+    content = (
+        "# audio_retention_days = 42\r\n"
+        f'  "audio_retention_days"  =  {old}  # 保持\r\n'
+        '[record]\r\nsource = "both"\r\n# keep this too'
+    ).encode()
+    path.write_bytes(content)
+    path.chmod(0o600)
+    command = ["set-retention", str(new), "--expected-days", str(old)]
+    if new and (not old or new < old):
+        assert cli.main(command) == 1
+        assert "--confirm-shortening" in capsys.readouterr().err
+        assert path.read_bytes() == content
+        command.append("--confirm-shortening")
+    assert cli.main(command) == 0
+    assert path.read_bytes() == content.replace(f"  {old}  #".encode(), f"  {new}  #".encode())
+    assert S_IMODE(path.stat().st_mode) == 0o600
+    assert list(path.parent.iterdir()) == [path]
+    assert cli.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["audio_retention_days"] == new
+    assert not load_config().data_dir.exists()
+
+
+def test_retention_default_and_missing_key(monkeypatch):
+    path = load_config().config_path
+    command = ["set-retention", "14", "--expected-days", "7"]
+    assert cli.main(command) == 0
+    assert path.read_text() == "audio_retention_days = 14\n"
+    assert S_IMODE(path.stat().st_mode) == 0o600
+    path.write_text("# keep\n[asr]\nlanguage = 'ja'\n")
+    monkeypatch.setenv("MIKA_ASR_LANGUAGE", "en")
+    assert cli.main(command) == 0
+    assert path.read_text() == "audio_retention_days = 14\n# keep\n[asr]\nlanguage = 'ja'\n"
+
+
+def test_set_retention_refuses_stale_invalid_or_unsafe_edits(monkeypatch):
+    path = load_config().config_path
+    path.parent.mkdir()
+    original = b"audio_retention_days = 30\n"
+    path.write_bytes(original)
+    command = ["set-retention", "14", "--expected-days", "30", "--confirm-shortening"]
+    assert cli.main(["set-retention", "14", "--expected-days", "7"]) == 1
+    assert cli.main(["set-retention", "-1", *command[2:]]) == 1
+    for key, value in [("MIKA_VIEW_ONLY", "on"), ("MIKA_AUDIO_RETENTION_DAYS", "30")]:
+        monkeypatch.setenv(key, value)
+        assert cli.main(command) == 1
+        monkeypatch.delenv(key)
+    assert path.read_bytes() == original
+    target = path.rename(path.with_name("other.toml"))
+    path.symlink_to(target)
+    assert cli.main(command) == 1
+    assert target.read_bytes() == original and path.is_symlink()
+    path.unlink()
+    for invalid in [
+        b"invalid",
+        original + b'[asr]\nlanguage="""ja\naudio_retention_days = 30\n"""',
+    ]:
+        path.write_bytes(invalid)
+        assert cli.main(command) == 1
+        assert path.read_bytes() == invalid
+
+
 def test_status_existing_db(capsys):
     with db.open_db(load_config().db_path) as conn, conn:
         session = db.create_session(conn, 10)
@@ -799,7 +864,7 @@ def test_json_snapshot_order_counts_and_no_recovery(capsys):
     result = snapshot(capsys)
     assert result["active_sessions"] == 1
     assert result["recording"]["state"] == "external" and not result["warnings"]
-    assert result["external_active_sessions"] == 1 and not result["local_recording_allowed"]
+    assert result["external_active_sessions"] == 1 and result["local_recording_allowed"]
     assert result["last_audio_at"] == 42
     assert result["pending_chunks"] == result["processing_chunks"] == result["failed_chunks"] == 1
     assert result["recent_segments"] == [
@@ -822,9 +887,15 @@ def test_external_sessions_and_unverified_publications(capsys, monkeypatch):
         db.add_recording(conn, second, "second.wav", 20, 1, "system")
     status = snapshot(capsys)
     assert status["recording"] == dict(
-        state="external", source="external", is_recording=True, session_id=None, ready_at=None
+        state="external",
+        source="external",
+        is_recording=True,
+        session_id=None,
+        ready_at=None,
+        mic_suspended=False,
+        yield_reason=None,
     )
-    assert status["external_active_sessions"] == 2 and not status["local_recording_allowed"]
+    assert status["external_active_sessions"] == 2 and status["local_recording_allowed"]
     assert status["last_audio_at"] == 40.5 and status["audio_retention_days"] == 10
     run = config.data_dir / "run"
     run.mkdir(mode=0o700)

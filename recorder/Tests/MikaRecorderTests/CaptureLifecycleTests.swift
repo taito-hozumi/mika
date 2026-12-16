@@ -897,6 +897,35 @@ final class TrackSessionTests: XCTestCase {
         return reopened
     }
 
+    func testSuspensionReleasesMicrophoneAndCancelsReopen() throws {
+        for changing in [false, true] {
+            let clock = TestClock(0)
+            let hal = FakeMicrophoneHAL()
+            try withSession(.mic, clock: clock, device: { MicrophoneCapture(hal: hal) }) { session, events in
+                try session.start()
+                let inbox = try XCTUnwrap(session.capture?.inbox)
+                pushAudio(inbox, frames: 4800)
+                if changing {
+                    inbox.markFormatChanged()
+                    try session.step()
+                    XCTAssertNotNil(session.reopening)
+                }
+                try session.suspendMicrophone()
+                try session.suspendMicrophone()
+                clock.set(15)
+                try session.step()
+                try session.writer.finish()
+                XCTAssertNil(session.reopening)
+                XCTAssertNil(session.capture)
+                XCTAssertEqual(hal.count("start"), 1)
+                XCTAssertEqual(hal.count("stop"), 1)
+                XCTAssertEqual(hal.count("destroy"), 1)
+                XCTAssertEqual(events.segments.first?["frames"] as? Int, 1600)
+                XCTAssertFalse(events.warnings.contains("stalled"))
+            }
+        }
+    }
+
     func testSystemReopenWithoutAudioOnlyWarnsStalled() throws {
         // Protocol v1: system audio delivers nothing while no app plays. A reopened system
         // track that stays silent past the reopen's five seconds warns `stalled` and goes on.
@@ -1385,6 +1414,27 @@ final class TrackSessionTests: XCTestCase {
         try test(recorder, control, system, events)
     }
 
+    func testSuspendedStartupDoesNotAuthorizeOrSelectMicrophone() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let options = try RecordOptions(["--mic-suspended", "--source", "both", "--out-dir", directory.path])
+        let control = StartupControl()
+        let system = FakeCapture(.system, clock: { mach_continuous_time() })
+        var states: [String] = []
+        let recorder = Recorder(options: options, control: control, emit: {
+            if let state = $0["state"] as? String { states.append(state) }
+        }) { track in
+            XCTAssertEqual(track, .system)
+            return system
+        }
+        try recorder.run()
+        XCTAssertEqual(system.starts, 1)
+        XCTAssertEqual(system.stops, 1)
+        XCTAssertFalse(control.authorized)
+        XCTAssertEqual(states, ["suspended"])
+    }
+
     func testStartupDoesNotListAgainAfterSystemStarts() throws {
         let hal = FakeMicrophoneHAL()
         try withRecorder(hal) { recorder, _, system, events in
@@ -1394,7 +1444,7 @@ final class TrackSessionTests: XCTestCase {
             XCTAssertEqual(hal.count("start"), 1)
             XCTAssertEqual(hal.count("stop"), 1)
             XCTAssertEqual(system.stops, 1)
-            XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["ready", "segment", "stopped"])
+            XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["ready", "mic_state", "segment", "stopped"])
             XCTAssertEqual(events.segments.first?["frames"] as? Int, 3_200)
         }
     }
@@ -1421,7 +1471,8 @@ final class TrackSessionTests: XCTestCase {
             try withRecorder(hal) { recorder, _, system, events in
                 XCTAssertThrowsError(try recorder.run())
                 XCTAssertEqual(system.starts, 0)
-                XCTAssertTrue(events.all.isEmpty)
+                XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["mic_state"])
+                XCTAssertEqual(events.all.first?["state"] as? String, "failed")
             }
             XCTAssertEqual(hal.count("start"), 0, AudioTransport.describe(transport))
         }
@@ -1474,7 +1525,8 @@ final class TrackSessionTests: XCTestCase {
                 XCTAssertEqual(hal.count("destroy"), 1)
                 XCTAssertTrue(hal.with { $0.listeners.isEmpty })
                 XCTAssertEqual(system.stops, 1)
-                XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["segment"])
+                XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["mic_state", "segment"])
+                XCTAssertEqual(events.all.first?["state"] as? String, "failed")
                 XCTAssertEqual(events.segments.first?["track"] as? String, "system")
                 XCTAssertEqual(events.segments.first?["frames"] as? Int, 3_200)
             }
@@ -1495,7 +1547,8 @@ final class TrackSessionTests: XCTestCase {
                 XCTAssertEqual(hal.count("destroy"), 1)
                 XCTAssertTrue(hal.with { $0.listeners.isEmpty })
                 XCTAssertEqual(system.stops, 1)
-                XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["segment"])
+                XCTAssertEqual(events.all.compactMap { $0["event"] as? String }, ["mic_state", "segment"])
+                XCTAssertEqual(events.all.first?["state"] as? String, "failed")
                 XCTAssertEqual(events.segments.first?["track"] as? String, "system")
             }
         }

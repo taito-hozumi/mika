@@ -27,10 +27,11 @@ extension View {
 // A decorative activity indicator. Mika does not read the input's audio levels.
 private struct ActivityWave: View {
   let live: Bool
+  let visible: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
-    let animate = live && !reduceMotion
+    let animate = live && visible && !reduceMotion
     TimelineView(.animation(minimumInterval: 1 / 15, paused: !animate)) { time in
       Canvas { context, size in
         let phase = animate ? time.date.timeIntervalSinceReferenceDate * 4 : 0
@@ -104,11 +105,18 @@ struct RecorderCard: View {
           .font(.headline).fixedSize(horizontal: false, vertical: true).padding(.vertical, 6)
         Button(action: setup) { Label("設定を開く", systemImage: "gearshape") }
           .buttonStyle(TransportButton()).control("setup", "Mika の接続設定を開く")
-      } else if model.status != nil || model.phase != .idle {
-        ActivityWave(live: live).frame(height: 32)
+      } else if model.status != nil || model.phase != .idle || model.paused {
+        ActivityWave(live: live, visible: model.visible).frame(height: 32)
+        if live && model.micSuspended {
+          yieldNotice
+        }
         HStack {
           // An external session has no local timer or stop control.
-          if model.phase == .idle, model.status?.recording.state == .external {
+          if model.paused {
+            Text("残り").font(.caption)
+            Text(model.clock).font(.title2.monospacedDigit())
+              .accessibilityLabel("再開まで残り " + model.clock)
+          } else if model.phase == .idle, model.status?.recording.state == .external {
             if let timestamp = model.status?.lastAudioAt {
               let date = Date(timeIntervalSince1970: timestamp)
               TimelineView(.periodic(from: .now, by: 30)) { timeline in
@@ -165,18 +173,49 @@ struct RecorderCard: View {
     .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
   }
 
+  private var yieldNotice: some View {
+    VStack(spacing: 5) {
+      Text("他端末に譲っています（PC音声のみ録音中）")
+        .font(.callout.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+      if let reason = model.yieldReason, !reason.isEmpty {
+        Text(reason).font(.caption).lineLimit(2).help(reason)
+      }
+      if !model.viewOnly && model.phase == .recording && model.source == .both {
+        Button(action: model.overrideYield) {
+          Label(model.overridePending ? "マイクを再開中" : "このMacで録る", systemImage: "play.fill")
+        }
+        .buttonStyle(TransportButton()).disabled(model.overridePending)
+        .control("overrideYield", "このMacでマイク録音を再開")
+      }
+    }
+    .multilineTextAlignment(.center).padding(.bottom, 5)
+  }
+
   @ViewBuilder private var action: some View {
     if model.canStop {
       let recording = model.phase == .recording
+      if recording {
+        Menu {
+          ForEach(PauseDuration.allCases, id: \.self) { duration in
+            Button(duration.rawValue) { model.pause(duration) }
+              .control("pause." + duration.rawValue, duration.rawValue + " 一時停止")
+          }
+        } label: {
+          Image(systemName: "pause.fill").frame(width: 28, height: 32)
+            .background(.white.opacity(0.16), in: Circle())
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .control("pause", "録音を一時停止する時間を選択").help("一時停止")
+      }
       Button(action: model.stop) {
         Label(recording ? "停止" : "取り消す", systemImage: recording ? "stop.fill" : "xmark")
       }
       .buttonStyle(TransportButton(stop: true))
       .control("stop", "録音を停止または開始を取り消す")
-    } else if !model.viewOnly && model.phase == .idle && model.status?.recording.source == nil {
-      Button(action: start) { Label("録音開始", systemImage: "record.circle.fill") }
+    } else if !model.viewOnly && model.phase == .idle && (model.paused || model.status?.permitsStart == true) {
+      Button(action: start) { Label(model.paused ? "今すぐ再開" : "録音開始", systemImage: "play.fill") }
         .buttonStyle(TransportButton()).disabled(!model.canStart)
-        .control("start", "選択した音源で録音開始")
+        .control(model.paused ? "resume" : "start", model.paused ? "今すぐ録音を再開" : "選択した音源で録音開始")
     }
   }
 }
@@ -189,7 +228,7 @@ private struct TransportButton: ButtonStyle {
     configuration.label
       .font(.system(size: 13, weight: .semibold))
       .foregroundStyle(stop ? Color.white : Color.mikaInk)
-      .frame(minWidth: 108, minHeight: 35)
+      .padding(.horizontal, 10).frame(minWidth: stop ? 76 : 108, minHeight: 35)
       .background(
         stop ? Color(red: 0.86, green: 0.15, blue: 0.24) : .mikaMint, in: Capsule()
       )
@@ -206,8 +245,14 @@ private struct SourceButtonStyle: ButtonStyle {
 
 struct SourceCards: View {
   let model: MenuModel
-  private var current: Source { model.source ?? model.status?.recording.source ?? model.selected }
-  private var locked: Bool { !model.canQuit || model.status?.recording.source != nil }
+  private var current: Source {
+    model.source ?? (model.status?.permitsStart == true ? model.selected : model.status?.recording.source)
+      ?? model.selected
+  }
+  private var locked: Bool {
+    !model.canQuit || model.paused
+      || (model.status?.recording.source != nil && model.status?.permitsStart != true)
+  }
 
   var body: some View {
     HStack(spacing: 8) {

@@ -33,11 +33,20 @@ private let started = """
 
   """
 private let ended = "{\"v\":1,\"event\":\"capture_ended\",\"session_id\":1}\n"
+private let bothStarted = started.replacingOccurrences(of: "mic", with: "both")
+private let suspended = """
+  {"v":1,"event":"mic_state","session_id":1,"state":"suspended","yield_reason":"busy","request_id":null}
+
+  """
+private let allowed = idle.replacingOccurrences(
+  of: "\"future\":true", with: "\"local_recording_allowed\":true,\"audio_retention_days\":10")
 private let fallback =
   "{\"v\":1,\"event\":\"warning\",\"code\":\"mic_fallback\",\"track\":\"mic\",\"message\":\"別の入力\"}\n"
 
 @MainActor private final class Fake: Runner {
   var time: Double = 0
+  var wall: Double = 1_700_000_000
+  var defaults: UserDefaults?
   var reply = idle
   var calls: [[String]] = []
   var commands: [[String]] { calls.filter { $0.first == "record" } }
@@ -47,7 +56,8 @@ private let fallback =
   var delay = false
   var blocked: CheckedContinuation<Void, Never>?
   lazy var model = MenuModel(
-    configuration: .init(executable: "/tmp/fake"), runner: self,
+    configuration: .init(executable: "/tmp/fake"), runner: self, defaults: defaults,
+    wallTime: { [unowned self] in self.wall },
     now: { [unowned self] in self.time })
 
   func run(_ config: Configuration, _ args: [String], input: Pipe?, receive: Receive?) async throws
@@ -68,10 +78,22 @@ private let fallback =
     model.panel(true)
     try await wait { self.model.status != nil }
   }
-  func finish(_ code: Int32 = 0) async throws {
-    exit?.resume(returning: Output(code: code))
+  func complete(_ code: Int32 = 0, error: String = "") {
+    exit?.resume(returning: Output(code: code, stderr: Data(error.utf8)))
     exit = nil
+  }
+  func finish(_ code: Int32 = 0, error: String = "") async throws {
+    complete(code, error: error)
     try await wait { self.model.phase == .idle }
+  }
+
+  func begin(alwaysOn: Bool = true) async throws {
+    reply = allowed
+    try await open()
+    if alwaysOn { model.alwaysOn = true } else { model.start() }
+    try await wait { self.exit != nil }
+    emit?(Data((model.selected == .both ? bothStarted : started).utf8))
+    try #require(model.phase == .recording)
   }
 }
 
@@ -84,6 +106,449 @@ private let fallback =
 }
 
 @Suite @MainActor struct MenuTests {
+  @Test func externalLocalSlotAndSuspensionStatus() async throws {
+    let f = Fake()
+    f.reply = allowed
+      .replacingOccurrences(of: "\"active_sessions\":0", with: "\"active_sessions\":2,\"external_active_sessions\":2")
+      .replacingOccurrences(of: "\"idle\",\"is_recording\":false,\"source\":null",
+        with: "\"external\",\"is_recording\":true,\"source\":\"external\",\"mic_suspended\":false")
+    try await f.open()
+    #expect(f.model.canStart && !f.model.canStop)
+    f.model.start()
+    try await wait { f.exit != nil }
+    f.model.stop()
+    try await f.finish()
+    f.reply = external.replacingOccurrences(of: "\"ready_at\":4.5",
+      with: "\"ready_at\":4.5,\"mic_suspended\":true,\"yield_reason\":\"another device\"")
+    f.model.refresh()
+    try await wait { f.model.micSuspended }
+    #expect(f.model.yieldReason == "another device" && !f.model.canStop)
+    f.model.overrideYield()
+    #expect(!f.model.overridePending && f.commands.count == 1)
+  }
+
+  @Test func manualStopPersistsEvenWhenAlwaysOnIsToggled() async throws {
+    let fixture = try LaunchFixture()
+    defer { fixture.cleanUp() }
+    fixture.defaults.set(true, forKey: "meetingConfirmed")
+    let f = Fake()
+    f.defaults = fixture.defaults
+    #expect(!f.model.alwaysOn && !f.model.manuallyStopped)
+    f.model.selected = .both
+    try await f.begin()
+    f.model.stop()
+    #expect(AlwaysOnPolicy(defaults: fixture.defaults).manuallyStopped)
+    f.emit?(Data(ended.utf8))
+    try await f.finish()
+    let next = Fake()
+    next.defaults = UserDefaults(suiteName: fixture.suite)
+    let m = next.model
+    #expect(m.alwaysOn && m.manuallyStopped && m.selected == .both)
+    m.alwaysOn = false
+    m.alwaysOn = true
+    try await next.open()
+    m.sleep()
+    m.wake()
+    next.wall += 86400
+    m.tick()
+    #expect(m.phase == .idle && next.commands.isEmpty)
+    m.start()
+    try await wait { next.exit != nil }
+    #expect(!AlwaysOnPolicy(defaults: fixture.defaults).manuallyStopped)
+    #expect(next.commands.first?.last == "both")
+    m.requestQuit()
+    try await next.finish()
+    #expect(!AlwaysOnPolicy(defaults: fixture.defaults).manuallyStopped)
+  }
+
+  @Test func morningMeansTheNextSix() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "Asia/Tokyo"))
+    for (hour, minute, expectedDay) in [(0, 0, 7), (5, 59, 7), (6, 0, 8), (23, 59, 8)] {
+      let date = try #require(calendar.date(from: DateComponents(
+        year: 2026, month: 3, day: 7, hour: hour, minute: minute)))
+      let target = calendar.date(from: DateComponents(year: 2026, month: 3, day: expectedDay, hour: 6))
+      #expect(PauseDuration.morning.deadline(from: date, calendar: calendar) == target)
+    }
+  }
+
+  @Test func deadlinesUseLocalTomorrowAcrossDaylightSaving() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let date = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 7, hour: 22)))
+    let deadlines = PauseDuration.allCases.map { $0.deadline(from: date, calendar: calendar) }
+    #expect(deadlines.map { $0.timeIntervalSince(date) } == [1800, 3600, 7200, 10800, 25200])
+    #expect(calendar.component(.hour, from: deadlines[4]) == 6)
+  }
+
+  @Test(arguments: [true, false])
+  func pauseSurvivesRelaunchAndConsumesOneDeadline(alwaysOn: Bool) async throws {
+    let fixture = try LaunchFixture()
+    defer { fixture.cleanUp() }
+    let f = Fake()
+    f.defaults = fixture.defaults
+    try await f.begin(alwaysOn: alwaysOn)
+    f.model.pause(.halfHour)
+    f.emit?(Data(ended.utf8))
+    try await f.finish()
+    #expect(f.model.paused && f.model.remaining == 1800 && !f.model.manuallyStopped)
+    f.model.requestQuit()
+    let next = Fake()
+    next.defaults = fixture.defaults
+    next.wall += 1799
+    let m = next.model
+    m.tick()
+    #expect(m.paused && m.remaining == 1 && next.commands.isEmpty)
+    m.sleep()
+    next.wall += 5
+    m.tick()
+    #expect(m.phase == .idle)
+    m.wake()
+    m.wake()
+    m.tick()
+    try await wait { next.exit != nil }
+    next.emit?(Data(started.utf8))
+    #expect(!m.paused && AlwaysOnPolicy(defaults: fixture.defaults).pauseUntil == nil)
+    m.tick()
+    #expect(next.commands.count == 1)
+    m.requestQuit()
+    next.emit?(Data(ended.utf8))
+    try await next.finish()
+    #expect(AlwaysOnPolicy(defaults: fixture.defaults).due(at: next.wall) == alwaysOn)
+  }
+
+  @Test func manualResumeClearsDeadlineAndCannotRestartTwice() async throws {
+    let f = Fake()
+    try await f.begin(alwaysOn: false)
+    f.model.pause(.hour)
+    f.emit?(Data(ended.utf8))
+    try await f.finish()
+    f.wall += 1
+    f.model.tick()
+    #expect(f.model.remaining == 3599)
+    f.model.start()
+    f.model.start()
+    try await wait { f.exit != nil }
+    f.emit?(Data(started.utf8))
+    f.model.sleep()
+    f.emit?(Data(ended.utf8))
+    try await f.finish()
+    f.wall += 5000
+    f.model.wake()
+    f.model.tick()
+    #expect(!f.model.paused && f.model.phase == .idle && f.commands.count == 2)
+  }
+
+  @Test func expiredPauseAtLaunchSurvivesInterruptedStartup() async throws {
+    let fixture = try LaunchFixture()
+    defer { fixture.cleanUp() }
+    let f = Fake()
+    f.defaults = fixture.defaults
+    var policy = AlwaysOnPolicy(defaults: fixture.defaults)
+    policy.pause(until: f.wall - 1)
+    let m = f.model
+    m.tick()
+    m.tick()
+    try await wait { f.exit != nil }
+    #expect(m.phase == .starting && f.commands.count == 1)
+    m.sleep()
+    m.wake()
+    #expect(m.phase == .stopping && !m.manuallyStopped)
+    f.complete()
+    try await wait { f.exit != nil && f.commands.count == 2 }
+    f.emit?(Data(started.utf8))
+    #expect(AlwaysOnPolicy(defaults: fixture.defaults).pauseUntil == nil)
+    m.sleep()
+    f.emit?(Data(ended.utf8))
+    try await f.finish()
+    m.wake()
+    m.tick()
+    #expect(m.phase == .idle && f.commands.count == 2)
+  }
+
+  @Test func disablingAlwaysOnCancelsPendingAutomaticCheck() async throws {
+    let f = Fake()
+    f.delay = true
+    f.model.alwaysOn = true
+    try await wait { f.blocked != nil }
+    f.model.alwaysOn = false
+    f.delay = false
+    f.blocked?.resume()
+    f.model.wake()
+    try await wait { f.model.status != nil }
+    #expect(f.commands.isEmpty && !f.model.manuallyStopped)
+  }
+
+  @Test func managedBothCanStartSuspendedWithoutMicCandidate() async throws {
+    let f = Fake()
+    f.reply = allowed
+      .replacingOccurrences(of: "\"state\":\"idle\"", with: "\"state\":\"idle\",\"mic_suspended\":false")
+      .replacingOccurrences(of: #""mic":{"uid":"a","name":"Mic","transport":"bltn","reason":"default","message":"Mic"}"#,
+        with: #""mic":null"#)
+    try await f.open()
+    #expect(f.model.devices?.mic == nil)
+    f.model.selected = .both
+    f.model.start()
+    try await wait { f.exit != nil }
+    f.emit?(Data((bothStarted + suspended).utf8))
+    #expect(f.model.phase == .recording && f.model.micSuspended)
+    f.model.stop()
+    f.emit?(Data(ended.utf8))
+    try await f.finish()
+  }
+
+  @Test func wakeWaitsForManagedExitAndIgnoresOldEvents() async throws {
+    let f = Fake()
+    try await f.begin()
+    let old = try #require(f.emit)
+    let m = f.model
+    m.sleep()
+    m.wake()
+    m.wake()
+    #expect(f.input?.fileHandleForReading.availableData.isEmpty == true)
+    #expect(!m.manuallyStopped && m.phase == .stopping)
+    old(Data(ended.utf8))
+    m.tick()
+    #expect(m.phase == .saving && f.commands.count == 1)
+    f.complete()
+    try await wait { f.commands.count == 2 && f.exit != nil }
+    old(Data(ended.utf8))
+    f.emit?(Data(started.utf8))
+    m.tick()
+    #expect(m.phase == .recording && f.commands.count == 2)
+    m.requestQuit()
+    f.emit?(Data(ended.utf8))
+    try await f.finish()
+    #expect(m.canQuit && !m.manuallyStopped)
+  }
+
+  @Test func sleepCancelsPendingCheckAndWakeRechecks() async throws {
+    let f = Fake()
+    f.delay = true
+    f.model.alwaysOn = true
+    try await wait { f.blocked != nil }
+    f.model.sleep()
+    f.model.wake()
+    f.delay = false
+    f.blocked?.resume()
+    try await wait { f.exit != nil }
+    #expect(f.calls.filter { $0.first == "status" }.count == 2 && f.commands.count == 1)
+    f.model.stop()
+    try await f.finish()
+  }
+
+  @Test(arguments: ["starting", "recording", "stopping"])
+  func localContentionPreservesExpiredPause(state: String) async throws {
+    let f = Fake()
+    try await f.begin(alwaysOn: false)
+    f.model.pause(.halfHour)
+    f.emit?(Data(ended.utf8))
+    try await f.finish()
+    f.reply = external
+      .replacingOccurrences(of: "\"state\":\"recording\"", with: "\"state\":\"\(state)\"")
+      .replacingOccurrences(of: "\"is_recording\":true",
+        with: "\"is_recording\":\(state == "recording" ? "true" : "null")")
+      .replacingOccurrences(of: "\"ready_at\":4.5",
+        with: "\"ready_at\":\(state == "starting" ? "null" : "4.5")")
+      .replacingOccurrences(of: "\"future\":true", with: "\"local_recording_allowed\":false")
+    f.wall += 1800
+    f.model.tick()
+    try await wait { f.model.message != nil }
+    #expect(f.model.paused && f.model.status?.recording.state.rawValue == state)
+    f.reply = allowed
+    f.wall += 29
+    f.model.tick()
+    #expect(f.model.phase == .idle)
+    f.wall += 1
+    f.model.tick()
+    try await wait { f.exit != nil }
+    try await f.finish(1, error: "a local recording session is already open")
+    #expect(f.model.paused && f.model.message?.contains("60秒") == true)
+    f.wall += 60
+    f.model.tick()
+    try await wait { f.exit != nil }
+    f.emit?(Data(started.utf8))
+    #expect(f.model.phase == .recording && !f.model.paused)
+    f.model.stop()
+    f.emit?(Data(ended.utf8))
+    try await f.finish()
+  }
+
+  @Test(arguments: [true, false])
+  func recoverableSessionPermitsWorkerAndStart(automatic: Bool) async throws {
+    let f = Fake()
+    f.reply = allowed.replacingOccurrences(of: "\"pending_chunks\":0",
+      with: "\"recoverable_sessions\":1,\"pending_chunks\":1")
+    try await f.open()
+    #expect(f.model.canStart)
+    f.model.processQueue()
+    try await wait { !f.model.working }
+    #expect(f.calls.contains(["worker", "--once"]))
+    if automatic { f.model.alwaysOn = true } else { f.model.start() }
+    try await wait { f.exit != nil }
+    #expect(f.commands == [["record", "--managed", "--source", "mic"]])
+    f.model.stop()
+    try await f.finish()
+  }
+
+  @Test func unverifiedSessionBlocksBeforeAndAfterLaunch() async throws {
+    let f = Fake()
+    f.reply = allowed
+      .replacingOccurrences(of: "\"idle\",\"is_recording\":false", with: "\"unknown\",\"is_recording\":null")
+      .replacingOccurrences(of: "\"local_recording_allowed\":true", with: "\"local_recording_allowed\":false")
+      .replacingOccurrences(of: "\"warnings\":[]",
+        with: #""warnings":[{"code":"session_unverified","track":null,"message":"unverified"}]"#)
+    f.model.alwaysOn = true
+    try await wait { f.model.message != nil }
+    #expect(!f.model.canStart && f.model.autoResumeBlocked && f.commands.isEmpty)
+    f.reply = allowed
+    f.model.refresh()
+    try await wait { f.model.canStart }
+    f.model.start()
+    try await wait { f.exit != nil }
+    try await f.finish(1, error: "a local recording session is already open or unverified")
+    #expect(f.model.autoResumeBlocked)
+  }
+
+  @Test(arguments: [false, true])
+  func sleepDuringRestartRequiresEndOnlyAfterNewReady(ready: Bool) async throws {
+    let f = Fake()
+    try await f.begin()
+    let restart = ended.replacingOccurrences(of: "}", with: ",\"restarting\":true}")
+    let next = started.replacingOccurrences(of: "\"session_id\":1", with: "\"session_id\":2")
+    f.emit?(Data((restart + (ready ? next : String(next.prefix { $0 != "\n" }) + "\n")).utf8))
+    f.model.sleep()
+    try await f.finish()
+    #expect((f.model.message != nil) == ready)
+    f.model.wake()
+    if ready {
+      #expect(f.model.phase == .idle && f.commands.count == 1)
+    } else {
+      try await wait { f.exit != nil }
+      #expect(f.commands.count == 2)
+      f.model.stop()
+      try await f.finish()
+    }
+  }
+
+  @Test func quitAlertActivatesMenuAppBeforeModal() throws {
+    // Exercise the call order without taking focus or displaying an actual modal in CI.
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+    let source = try String(contentsOf: root.appendingPathComponent("Sources/MikaMenu/App.swift"),
+      encoding: .utf8)
+    let quit = try #require(source.range(of: "func applicationShouldTerminate("))
+    let lines = source[quit.upperBound...].split(separator: "\n").map {
+      $0.trimmingCharacters(in: .whitespaces)
+    }
+    let modal = try #require(lines.firstIndex { $0.contains("alert.runModal()") })
+    #expect(modal > 0 && lines[modal - 1] == "NSApp.activate()")
+  }
+
+  @Test func transientErrorsBackOffAndPermanentErrorsHalt() async throws {
+    let f = Fake()
+    f.model.alwaysOn = true
+    for seconds in [30, 60, 120, 240, 480, 600, 600] {
+      try await wait { f.exit != nil }
+      try await f.finish(1, error: "device changed")
+      f.wall += Double(seconds) - 1
+      f.model.tick()
+      #expect(f.model.phase == .idle)
+      f.wall += 1
+      f.model.tick()
+    }
+    try await wait { f.exit != nil }
+    try await f.finish(1, error: "the recording store changed between sessions")
+    f.wall += 86400
+    f.model.wake()
+    #expect(f.model.message?.contains("保存先") == true && f.model.phase == .idle)
+    f.model.start()
+    try await wait { f.exit != nil }
+    try await f.finish(1, error: "Microphone access was denied or restricted in System Settings.")
+    f.wall += 86400
+    f.model.tick()
+    #expect(f.model.message?.contains("権限") == true && f.model.phase == .idle)
+  }
+
+  @Test func noAutomaticRecordingWhenDisallowedOrViewOnly() async throws {
+    let f = Fake()
+    f.reply = ingested
+    f.model.alwaysOn = true
+    try await wait { f.model.message != nil }
+    f.reply = allowed
+    f.model.wake()
+    try await wait { f.model.canStart }
+    f.model.tick()
+    #expect(f.model.phase == .idle && f.commands.isEmpty)
+    let fixture = try LaunchFixture()
+    defer { fixture.cleanUp() }
+    var policy = AlwaysOnPolicy(defaults: fixture.defaults)
+    policy.enabled = true
+    let monitor = MenuModel(configuration: .init(executable: "/tmp/fake"), runner: f,
+      forcedViewOnly: true, defaults: fixture.defaults, now: { 0 })
+    monitor.wake()
+    monitor.tick()
+    try await wait { monitor.status != nil }
+    monitor.setRetention(.init(current: 10, days: 0))
+    #expect(monitor.message?.contains("閲覧専用") == true && !monitor.canStart)
+    #expect(f.calls.allSatisfy { $0.first == "status" })
+  }
+
+  @Test func yieldOverrideAndRestartsKeepOneContinuousTimer() async throws {
+    let f = Fake()
+    let m = f.model
+    m.selected = .both
+    try await f.begin()
+    f.time = 9
+    f.emit?(Data(suspended.utf8))
+    #expect(m.micSuspended && m.yieldReason == "busy")
+    m.overrideYield()
+    m.overrideYield()
+    let input = try #require(f.input)
+    #expect(input.fileHandleForReading.availableData == Data("{\"v\":1,\"cmd\":\"override_yield\"}\n".utf8))
+    #expect(m.micSuspended && m.overridePending)
+    f.emit?(Data(suspended.replacingOccurrences(of: "suspended", with: "failed").utf8))
+    #expect(m.micSuspended && !m.overridePending && m.warning != nil)
+    let restart = ended.replacingOccurrences(of: "}", with: ",\"restarting\":true}")
+    f.emit?(Data(restart.utf8))
+    m.tick()
+    #expect(m.phase == .recording && m.elapsed == 9 && m.micSuspended)
+    func nextSession(_ events: String) -> Data {
+      Data(events.replacingOccurrences(of: "\"session_id\":1", with: "\"session_id\":2").utf8)
+    }
+    f.emit?(nextSession(bothStarted + suspended))
+    m.overrideYield()
+    #expect(m.overridePending)
+    f.emit?(nextSession(restart))
+    f.emit?(Data((bothStarted + suspended.replacingOccurrences(of: "suspended", with: "active")).utf8))
+    f.time += 5
+    m.tick()
+    #expect(m.phase == .recording && m.elapsed == 14 && f.commands.count == 1)
+    #expect(!m.micSuspended && m.yieldReason == nil && !m.overridePending)
+    m.stop()
+    f.emit?(Data(ended.utf8))
+    try await f.finish()
+  }
+
+  @Test func retentionRequiresConfirmationAndExpectedValue() async throws {
+    #expect(RetentionChange(current: 0, days: 30).shortens)
+    #expect(!RetentionChange(current: 7, days: 0).shortens)
+    #expect(!RetentionChange(current: 7, days: 14).shortens)
+    let f = Fake()
+    f.reply = allowed
+    try await f.open()
+    let shorter = RetentionChange(current: 10, days: 7)
+    f.model.setRetention(shorter)
+    f.model.setRetention(.init(current: 14, days: 7), confirmed: true)
+    #expect(!f.model.savingRetention)
+    f.model.setRetention(shorter, confirmed: true)
+    f.model.setRetention(shorter, confirmed: true)
+    #expect(f.model.savingRetention && !f.model.canQuit)
+    try await wait { !f.model.savingRetention }
+    #expect(f.calls.filter { $0.first == "set-retention" } ==
+      [["set-retention", "7", "--expected-days", "10", "--confirm-shortening"]])
+  }
+
   @Test func externalStatusAndLegacyFallback() throws {
     let old = try Status.parse(Data(idle.utf8))
     #expect(old.permitsStart && old.lastAudioAt == nil && old.audioRetentionDays == nil)
@@ -392,7 +857,7 @@ private let fallback =
     let runner = ProcessRunner()
     let pipe = Pipe()
     let script =
-      "dd if=/dev/zero bs=65536 count=40 >&2 2>/dev/null; echo ready; cat >/dev/null; echo done"
+      "dd if=/dev/zero bs=65536 count=40 >&2 2>/dev/null; echo ready; cat >/dev/null; echo done; echo tail >&2"
     var data = Data()
     let result = try await runner.run(.init(executable: "/bin/sh"), ["-c", script], input: pipe) {
       block in
@@ -400,6 +865,7 @@ private let fallback =
       if data.count == 6 { try? pipe.fileHandleForWriting.close() }
     }
     #expect(result.code == 0 && result.stderr.count >= 1_048_576)
+    #expect(result.stderr.suffix(5) == Data("tail\n".utf8))
     #expect(String(decoding: data, as: UTF8.self) == "ready\ndone\n")
   }
 }

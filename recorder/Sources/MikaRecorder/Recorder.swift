@@ -6,11 +6,19 @@ import RecorderSupport
 protocol RecordingControl {
     func shouldStop(waitMilliseconds: Int32) throws -> Bool
     func authorizeMicrophone() throws -> Bool
+    func takeSuspensions() -> [String?]
+}
+
+extension RecordingControl {
+    func takeSuspensions() -> [String?] { [] }
 }
 
 final class StopControl: RecordingControl, @unchecked Sendable {
     private let lock = NSLock()
     private var micAuthorized: Bool?
+    private var input = ControlInput()
+
+    func takeSuspensions() -> [String?] { input.takeSuspensions() }
 
     init() {
         Thread.detachNewThread {
@@ -27,7 +35,7 @@ final class StopControl: RecordingControl, @unchecked Sendable {
         return true
     }
 
-    // stdin belongs to the caller. Consume any data to continue monitoring for EOF.
+    // Only the recorder thread consumes stdin. EOF retains its original stop semantics.
     func shouldStop(waitMilliseconds: Int32 = 0) throws -> Bool {
         if mika_stop_requested() { return true }
         var descriptor = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
@@ -44,6 +52,7 @@ final class StopControl: RecordingControl, @unchecked Sendable {
             if count == 0 || (count < 0 && errno == EBADF) {
                 return latchStop()
             }
+            if count > 0, input.consume(bytes.prefix(count)) { return latchStop() }
             if count < 0 && errno != EINTR && errno != EAGAIN {
                 throw RecorderError("Could not read standard input: \(String(cString: strerror(errno)))")
             }
@@ -299,6 +308,9 @@ final class TrackSession {
             return
         }
         guard let capture else { return }
+        if (capture.device as? SystemCapture)?.takeExclusionWarning() == true {
+            try writer.warn("exclusion_update_failed", "System audio exclusions may be incomplete.")
+        }
         try drain(capture)
         // Read after the drain, as in protocol v1: writing the last batches may take long.
         let now = clock()
@@ -314,6 +326,16 @@ final class TrackSession {
         } else if capture.watchdog.stalled(at: now) {
             try writer.warn("stalled", "No audio batches have arrived for 5 seconds.")
         }
+    }
+
+    /// Acknowledge suspension only once the IOProc is released and the last
+    /// buffered samples have been converted. Cancel even a pending reopen.
+    func suspendMicrophone() throws {
+        precondition(track == .mic)
+        reopening = nil
+        try capture?.device.stop()
+        try drainRemaining()
+        capture = nil
     }
 
     /// Stops the capture as the recording ends. A capture Core Audio did not confirm stopped
@@ -395,24 +417,61 @@ final class TrackSession {
 /// Prepare before any IO. System audio starts first so a permission prompt cannot
 /// leave the microphone running. Starting the prepared microphone never selects again.
 func startTracks(
-    _ sessions: [TrackSession], shouldStop: () throws -> Bool, pause: () throws -> Bool
+    _ sessions: [TrackSession], shouldStop: () throws -> Bool,
+    onMicFailure: () throws -> Void = {}, pause: () throws -> Bool
 ) throws -> Bool {
+    var opening: Track?
     do {
         var prepared: [(TrackSession, any DeviceCapture)] = []
         let ioOrder = sessions.filter { $0.track == .system } + sessions.filter { $0.track == .mic }
         for session in ioOrder {
             if try shouldStop() { return false }
+            opening = session.track
             guard let device = try session.prepareForStart(pause: pause) else { return false }
             prepared.append((session, device))
         }
         for (session, device) in prepared {
             if try shouldStop() { return false }
+            opening = session.track
             try session.start(device)
         }
+        opening = nil
         return try !shouldStop()
     } catch {
         if try shouldStop() { return false }
+        if opening == .mic { try onMicFailure() }
         throw error
+    }
+}
+
+/// Keep fractional frames across ticks. Both tracks use the same continuous
+/// host clock and the same mapping to Unix time as the HAL callback batches.
+struct MicSilence {
+    private let anchor: CaptureClock
+    private let start: Double
+    private var written = 0
+
+    init(clock: CaptureClock, nextSample: Double?) {
+        anchor = clock
+        if let nextSample, abs(nextSample - clock.wallTime) < 0.5 {
+            start = nextSample
+        } else {
+            start = clock.wallTime
+        }
+    }
+
+    mutating func fill(until now: UInt64, writer: TrackWriter) throws {
+        guard now >= anchor.continuousTime else { return }
+        let elapsed = AVAudioTime.seconds(forHostTime: now - anchor.continuousTime)
+        let due = Int((elapsed + (anchor.wallTime - start)) * Double(sampleRate))
+        while written < due {
+            let count = min(due - written, 1600)
+            try writer.append(
+                [Int16](repeating: 0, count: count),
+                startedAt: start + Double(written) / Double(sampleRate)
+            )
+            written += count
+        }
     }
 }
 
@@ -424,13 +483,15 @@ final class Recorder {
     private let writers: [Track: TrackWriter]
     private var sessions: [Track: TrackSession] = [:]
     private var readySent = false
+    private var suspended: Bool
+    private var silence: MicSilence?
     private var micNotice = MicrophoneNotice()
 
     convenience init(options: RecordOptions, output: EventOutput) {
         self.init(options: options, control: StopControl(), emit: output.emit) { track in
             switch track {
             case .mic: MicrophoneCapture(pinnedUID: options.micDevice)
-            case .system: SystemCapture()
+            case .system: SystemCapture(exclusions: options.exclusions)
             }
         }
     }
@@ -440,6 +501,7 @@ final class Recorder {
         device: @escaping (Track) -> any DeviceCapture
     ) {
         self.options = options
+        suspended = options.micSuspended
         self.control = control
         self.emit = emit
         tracks = options.source.tracks
@@ -494,7 +556,37 @@ final class Recorder {
             "tracks": tracks.map(\.rawValue), "synthetic": options.synthetic != nil,
         ])
         readySent = true
+        if writers[.mic] != nil {
+            try emitMicState(suspended ? "suspended" : "active")
+        }
         try emitMicrophoneWarning()
+    }
+
+    private func emitMicState(_ state: String, request: String? = nil) throws {
+        try emit([
+            "event": "mic_state", "v": 1, "state": state,
+            "request_id": request.map { $0 as Any } ?? NSNull(),
+        ])
+    }
+
+    private func handleCommands() throws {
+        for request in control.takeSuspensions() {
+            guard options.source == .both, let writer = writers[.mic] else {
+                try emitMicState("failed", request: request)
+                continue
+            }
+            if !suspended {
+                do {
+                    try sessions[.mic]?.suspendMicrophone()
+                } catch {
+                    try emitMicState("failed", request: request)
+                    throw error
+                }
+                suspended = true
+                silence = MicSilence(clock: CaptureClock(), nextSample: writer.nextSampleTime)
+            }
+            try emitMicState("suspended", request: request)
+        }
     }
 
     private func runSynthetic(_ synthetic: Synthetic) throws {
@@ -507,6 +599,7 @@ final class Recorder {
 
         repeat {
             let stop = try control.shouldStop(waitMilliseconds: 10)
+            if !stop { try handleCommands() }
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
             let due = min(maximum, Int(elapsed * Double(sampleRate)))
             while generated < due {
@@ -520,7 +613,8 @@ final class Recorder {
                 }
                 let timestamp = wallStart + Double(generated) / Double(sampleRate)
                 for track in tracks {
-                    try writers[track]?.append(samples, startedAt: timestamp)
+                    let pcm = track == .mic && suspended ? [Int16](repeating: 0, count: count) : samples
+                    try writers[track]?.append(pcm, startedAt: timestamp)
                 }
                 generated += count
             }
@@ -530,14 +624,25 @@ final class Recorder {
 
     private func startDevices() throws -> Bool {
         if try control.shouldStop(waitMilliseconds: 0) { return false }
-        if writers[.mic] != nil {
-            guard try control.authorizeMicrophone() else { return false }
+        if writers[.mic] != nil && !suspended {
+            do {
+                guard try control.authorizeMicrophone() else { return false }
+            } catch {
+                try emitMicState("failed")
+                throw error
+            }
         }
-        return try startTracks(
-            tracks.compactMap { sessions[$0] },
+        let starting = tracks.filter { !suspended || $0 != .mic }
+        let started = try startTracks(
+            starting.compactMap { sessions[$0] },
             shouldStop: { try control.shouldStop(waitMilliseconds: 0) },
+            onMicFailure: { try emitMicState("failed") },
             pause: { try control.shouldStop(waitMilliseconds: 100) }
         )
+        if started && suspended {
+            silence = MicSilence(clock: CaptureClock(), nextSample: nil)
+        }
+        return started
     }
 
     private func announce(_ capture: ActiveCapture) throws {
@@ -559,10 +664,21 @@ final class Recorder {
 
     private func runDevices() throws {
         let start = DispatchTime.now().uptimeNanoseconds
-        while try !control.shouldStop(waitMilliseconds: 10) {
-            for track in tracks {
+        while true {
+            let stop = try control.shouldStop(waitMilliseconds: 10)
+            if !stop { try handleCommands() }
+            if let writer = writers[.mic] {
+                try silence?.fill(until: mach_continuous_time(), writer: writer)
+            }
+            if stop { return }
+            for track in tracks where track != .mic || !suspended {
                 if mika_stop_requested() { return }
-                try sessions[track]?.step()
+                do {
+                    try sessions[track]?.step()
+                } catch {
+                    if track == .mic { try emitMicState("failed") }
+                    throw error
+                }
             }
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
             if let duration = options.duration, elapsed >= duration { break }

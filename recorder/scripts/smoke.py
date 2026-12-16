@@ -17,6 +17,7 @@ BINARY = Path(__file__).resolve().parents[1] / ".build/release/mika-recorder"
 TRACKS = ["mic", "system"]
 READY = {"event": "ready", "version": "0.3.0", "tracks": TRACKS, "synthetic": True}
 STOPPED = {"event": "stopped"}
+ACTIVE = {"event": "mic_state", "v": 1, "state": "active", "request_id": None}
 
 
 def start(directory, *options, stdin=subprocess.PIPE, waveform="sine", pass_fds=()):
@@ -44,6 +45,7 @@ def start(directory, *options, stdin=subprocess.PIPE, waveform="sine", pass_fds=
 def read_ready(process, *, timeout=5):
     assert select.select([process.stdout], [], [], timeout)[0], "stdout did not flush ready"
     assert json.loads(process.stdout.readline()) == READY
+    assert json.loads(process.stdout.readline()) == ACTIVE
 
 
 def wait_for_exit(process, timeout):
@@ -88,12 +90,12 @@ def validate_wav(path, frames, *, silent=False):
 
 
 def validate(directory, events, *, expected=None, silent=False, allow_empty=False):
-    assert events[0] == READY
+    assert events[:2] == [READY, ACTIVE]
     assert events[-1] == STOPPED
     segments = {track: [] for track in TRACKS}
     paths = set()
     warnings = []
-    for event in events[1:-1]:
+    for event in events[2:-1]:
         if event["event"] == "warning":
             assert set(event) == {"event", "track", "code", "message"}
             assert (event["track"], event["code"]) == ("system", "silent")
@@ -179,7 +181,43 @@ def test_closed_pipe_during_rotation(directory):
     print("closed pipe during rotation: both tracks finalized 36000 frames and released the lock")
 
 
+def check_suspension(root):
+    for initial in (False, True):
+        directory = root / ("start-suspended" if initial else "suspend")
+        directory.mkdir()
+        options = ["--mic-suspended"] if initial else []
+        with start(directory, *options, "--duration", "4") as process:
+            assert json.loads(process.stdout.readline()) == READY
+            state = "suspended" if initial else "active"
+            assert json.loads(process.stdout.readline()) == {**ACTIVE, "state": state}
+            wait_for_partials(directory, process)
+            time.sleep(0.15)
+            process.stdin.write(b'{"cmd":"suspend_mic","v":1,"request_id":"a"}\n')
+            process.stdin.flush()
+            assert json.loads(process.stdout.readline()) == {
+                **ACTIVE,
+                "state": "suspended",
+                "request_id": "a",
+            }
+            time.sleep(0.2)
+            process.stdin.write(b'{"cmd":"stop"}\n')
+            process.stdin.flush()
+            events = collect(process, timeout=3)
+        assert events[-1] == STOPPED
+        mic, system = events[:-1]
+        assert mic["track"] == "mic" and system["track"] == "system"
+        assert mic["started_at"] == system["started_at"]
+        assert mic["frames"] == system["frames"] and mic["frames"] > 3200
+        for item in (mic, system):
+            is_mic = item is mic
+            path = directory / item["path"]
+            validate_wav(path, item["frames"], silent=initial and is_mic)
+            assert any(path.read_bytes()[-3200:]) != is_mic
+        print(f"{directory.name}: aligned silent mic and live system audio", flush=True)
+
+
 def main(root):
+    check_suspension(root)
     for label, duration, waveform, expected in [
         ("rotation", "5", "sine", [32000, 32000, 16000]),
         ("silence", "10.1", "silence", [32000] * 5 + [1600]),
@@ -202,7 +240,7 @@ def main(root):
                 process.stdin.close()
             else:
                 os.kill(process.pid, stop)
-            result = validate(directory, [READY, *collect(process, timeout=5)])
+            result = validate(directory, [READY, ACTIVE, *collect(process, timeout=5)])
         print(f"{label}: {result}; stopped with exit code 0", flush=True)
 
     for stop in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, None):
@@ -236,7 +274,7 @@ def main(root):
     directory = root / "empty"
     directory.mkdir()
     with start(directory, stdin=subprocess.DEVNULL) as process:
-        assert collect(process, timeout=5) == [READY, STOPPED]
+        assert collect(process, timeout=5) == [READY, ACTIVE, STOPPED]
     assert not list(directory.iterdir())
     print("immediate EOF: no files finalized", flush=True)
 

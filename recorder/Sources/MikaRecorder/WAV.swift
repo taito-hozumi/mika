@@ -125,6 +125,7 @@ final class TrackWriter {
     private var silentFrames = 0
     private var warned = false
     private var writtenFrames = 0
+    private(set) var nextSampleTime: Double?
 
     init(_ track: Track, options: RecordOptions, event: @escaping ([String: Any]) throws -> Void) {
         self.track = track
@@ -157,6 +158,7 @@ final class TrackWriter {
             let slice = samples[offset..<end]
             try active.append(slice)
             writtenFrames += slice.count
+            nextSampleTime = startedAt + Double(end) / Double(sampleRate)
             if track == .system && !warned {
                 try measureSilence(slice)
             }

@@ -80,7 +80,8 @@ actor ProcessRunner: Runner {
     }
     try process.run()
     async let stdout = Self.drain(out.fileHandleForReading, receive: receive)
-    async let stderr = Self.drain(err.fileHandleForReading, receive: nil)
+    // Managed recordings can run for days. Keep the final diagnostics for retry decisions.
+    async let stderr = Self.drain(err.fileHandleForReading, receive: nil, keepTail: receive != nil)
     let timeout = Task {
       guard args.first == "status" || args.first == "doctor" else { return }
       try await Task.sleep(for: .seconds(args.first == "status" ? 8 : 20))
@@ -98,7 +99,7 @@ actor ProcessRunner: Runner {
   }
 
   // Two independent blocking readers keep full stderr pipes from stalling JSONL.
-  private static func drain(_ handle: FileHandle, receive: Receive?) async -> Data {
+  private static func drain(_ handle: FileHandle, receive: Receive?, keepTail: Bool = false) async -> Data {
     let (stream, chunks) = AsyncStream<Data>.makeStream()
     DispatchQueue.global(qos: .utility).async {
       defer { chunks.finish() }
@@ -110,7 +111,14 @@ actor ProcessRunner: Runner {
     }
     var data = Data()
     for await block in stream {
-      if let receive { await receive(block) } else if data.count < 1_048_576 { data.append(block) }
+      if let receive {
+        await receive(block)
+      } else if keepTail {
+        data.append(block)
+        if data.count > 1_048_576 { data.removeFirst(data.count - 1_048_576) }
+      } else if data.count < 1_048_576 {
+        data.append(block)
+      }
     }
     return data
   }
