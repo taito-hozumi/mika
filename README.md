@@ -56,7 +56,7 @@ v0.3.0 · Developer preview · [Roadmap](docs/roadmap.md) (Japanese)
 | Screen context (frontmost app and visible apps on each display while recording) | Off by default. Window titles for allowed apps and MCP access are separate opt-ins. |
 | Recording across two Macs | Not yet |
 
-After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.3.0.dmg` in `menubar/.build/`. Use `mika init --write-cli` to suggest this environment to the app. In Settings, select the CLI, review storage paths and save to check status. Suggestions never replace saved settings automatically.
+After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.3.0.dmg` in `menubar/.build/`. Run `mika init --write-cli` before opening the app. If no CLI is saved, Mika automatically connects to the trusted environment in `cli.json` and saves it. To connect manually, open the advanced settings under 詳細設定.
 
 ## Full guide
 

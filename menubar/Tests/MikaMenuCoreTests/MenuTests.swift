@@ -228,57 +228,26 @@ private let fallback =
     #expect(f.commands.isEmpty)
   }
 
-  @Test func invitationRechecksAndNeverUsesMeetingMode() async throws {
+  @Test func sleepStopsRecordingAndWakeOnlyChecksStatus() async throws {
     let f = Fake()
     try await f.open()
     let m = f.model
     m.panel(false)
     m.selected = .both
-    f.time = 3600
-    m.tick()
-    #expect(!m.invited)
-    m.duckEnabled = true
-    f.time += 59 * 60
-    m.tick()
-    #expect(!m.invited)
-    f.time += 60
-    m.tick()
-    try await wait { m.invited }
-    #expect(f.commands.isEmpty)
-    m.later()
-    #expect(!m.invited)
-    f.time += 3600
-    m.tick()
-    try await wait { m.invited }
-    m.start(duck: true)
+    m.start()
     try await wait { f.exit != nil }
-    #expect(f.commands == [["record", "--managed", "--source", "mic"]])
-    #expect(m.selected == .both && m.source == .mic && !m.invited)
+    f.emit?(Data(started.replacingOccurrences(of: "mic", with: "both").utf8))
+    #expect(m.phase == .recording && m.source == .both)
     m.sleep()
     #expect(m.phase == .stopping)
+    f.emit?(Data(ended.utf8))
     try await f.finish()
-    m.wake()
-    #expect(!m.invited && f.commands.count == 1)
-  }
-
-  @Test func duckConflictAndWake() async throws {
-    let f = Fake()
-    try await f.open()
-    let m = f.model
-    m.panel(false)
-    m.duckEnabled = true
-    m.sleep()
-    f.time = 5000
-    m.wake()
-    try await wait { f.calls.count == 2 }
-    #expect(!m.invited)
-    f.time += 3600
-    m.tick()
-    try await wait { m.invited }
+    let beforeWake = f.calls.count
     f.reply = external
-    m.start(duck: true)
-    try await wait { m.phase == .idle }
-    #expect(!m.invited && f.commands.isEmpty)
+    m.wake()
+    try await wait { m.status?.activeSessions == 1 }
+    #expect(f.calls.count == beforeWake + 1 && f.calls.last?.first == "status")
+    #expect(!m.canStart && !m.canStop && f.commands.count == 1)
   }
 
   @Test func preferredFallbackStopsAndFailureClearsPreview() async throws {
@@ -308,10 +277,9 @@ private let fallback =
     let f = Fake()
     f.reply = idle.replacingOccurrences(of: "\"pending_chunks\":0", with: "\"pending_chunks\":1")
     try await f.open()
-    f.model.duckEnabled = true
     f.time = 5000
     f.model.tick()
-    #expect(!f.model.invited && f.calls.allSatisfy { $0.first == "status" })
+    #expect(f.calls.allSatisfy { $0.first == "status" })
     f.model.processQueue()
     f.model.processQueue()
     try await wait { !f.model.working }
@@ -436,7 +404,7 @@ private let fallback =
   }
 }
 
-@Test @MainActor func cliSuggestionsAreDraftsUntilExplicitlySaved() async throws {
+@Test @MainActor func manualCandidatesRespectTrustAndExplicitSelection() async throws {
   let fm = FileManager.default
   let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   defer { try? fm.removeItem(at: home) }
@@ -499,4 +467,116 @@ private let fallback =
   try fm.removeItem(at: file)
   try fm.createSymbolicLink(at: file, withDestinationURL: checkout)
   #expect(empty.candidates(home: home, app: app).count == 1)
+}
+
+@MainActor private struct LaunchFixture {
+  let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let suite = "MikaMenuTests." + UUID().uuidString
+  let defaults: UserDefaults
+  var file: URL { home.appendingPathComponent("Library/Application Support/Mika/cli.json") }
+  var cli: URL { home.appendingPathComponent("env/bin/mika") }
+  var overrides: [String: String] {
+    ["MIKA_HOME": home.path, "MIKA_CONFIG": home.appendingPathComponent("demo.toml").path]
+  }
+
+  init() throws {
+    defaults = try #require(UserDefaults(suiteName: suite))
+    for path in [file, cli] {
+      try FileManager.default.createDirectory(
+        at: path.deletingLastPathComponent(), withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+    }
+    try Data().write(to: cli)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+  }
+
+  func writeHint(viewOnly: Bool? = nil, mode: Int = 0o600) throws {
+    var hint: [String: Any] = ["cli": cli.path, "environment": overrides]
+    if let viewOnly { hint["view_only"] = viewOnly }
+    try JSONSerialization.data(withJSONObject: hint).write(to: file)
+    try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path)
+  }
+
+  func launch() -> Configuration { .atLaunch(defaults: defaults, home: home) }
+
+  func cleanUp() {
+    defaults.removePersistentDomain(forName: suite)
+    try? FileManager.default.removeItem(at: home)
+  }
+}
+
+@Suite @MainActor struct LaunchTests {
+  @Test(arguments: [false, true])
+  func firstLaunchSavesHintAndChecksStatus(viewOnly: Bool) async throws {
+    let fixture = try LaunchFixture()
+    defer { fixture.cleanUp() }
+    try fixture.writeHint(viewOnly: viewOnly ? true : nil)
+    let config = fixture.launch()
+    #expect(config == Configuration(
+      executable: fixture.cli.path, overrides: fixture.overrides, viewOnly: viewOnly))
+    let fake = Fake()
+    let model = MenuModel(configuration: config, runner: fake, now: { 0 })
+    #expect(!model.checkedConnection)
+    model.refresh(devices: true)
+    try await wait { model.checkedConnection }
+    #expect(model.status != nil && model.viewOnly == viewOnly && model.canStart != viewOnly)
+    let expected = ["status", "--json", "--recent", "0"] + (viewOnly ? [] : ["--devices"])
+    #expect(fake.calls == [expected])
+    try fixture.writeHint(viewOnly: !viewOnly)
+    #expect(fixture.launch() == config)
+  }
+
+  @Test func failedStatusKeepsTheConnectionForRetry() async throws {
+    let fixture = try LaunchFixture()
+    defer { fixture.cleanUp() }
+    try fixture.writeHint(viewOnly: true)
+    let fake = Fake()
+    fake.reply = "invalid"
+    let model = MenuModel(configuration: fixture.launch(), runner: fake, now: { 0 })
+    model.refresh(devices: true)
+    try await wait { model.checkedConnection }
+    #expect(model.status == nil && model.viewOnly && !model.canStart)
+    #expect(model.configuration.executable == fixture.cli.path)
+    fake.reply = ingested
+    model.refresh(devices: true)
+    try await wait { model.status?.recording.state == .external }
+    #expect(model.viewOnly && !model.canStop && fake.calls.count == 2)
+    #expect(fake.calls.allSatisfy { $0 == ["status", "--json", "--recent", "0"] })
+  }
+
+  @Test func existingSelectionWinsEvenWhenUnavailable() throws {
+    let fixture = try LaunchFixture()
+    defer { fixture.cleanUp() }
+    let saved = Configuration(executable: "/missing", overrides: ["MIKA_HOME": fixture.home.path])
+    saved.save(to: fixture.defaults)
+    try fixture.writeHint(viewOnly: true)
+    #expect(fixture.launch() == saved)
+  }
+
+  @Test func missingOrUntrustedHintNeverRunsOtherCandidates() async throws {
+    let fixture = try LaunchFixture()
+    defer { fixture.cleanUp() }
+    let fm = FileManager.default
+    let tool = fixture.home.appendingPathComponent(".local/bin/mika")
+    try fm.createDirectory(at: tool.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.copyItem(at: fixture.cli, to: tool)
+    let empty = Configuration(executable: "")
+    #expect(empty.candidates(home: fixture.home, app: fixture.home).first?.executable == tool.path)
+    #expect(fixture.launch() == empty)
+    try fixture.writeHint(mode: 0o644)
+    #expect(fixture.launch() == empty)
+    try fixture.writeHint()
+    try Data("{".utf8).write(to: fixture.file)
+    #expect(fixture.launch() == empty)
+    try fixture.writeHint()
+    try fm.setAttributes([.posixPermissions: 0o722], ofItemAtPath: fixture.cli.path)
+    let config = fixture.launch()
+    #expect(config == empty && fixture.defaults.object(forKey: "cli") == nil)
+    let fake = Fake()
+    let model = MenuModel(configuration: config, runner: fake, now: { 0 })
+    model.refresh(devices: true)
+    model.panel(true)
+    await Task.yield()
+    #expect(fake.calls.isEmpty && !model.canStart && !model.checkedConnection)
+  }
 }

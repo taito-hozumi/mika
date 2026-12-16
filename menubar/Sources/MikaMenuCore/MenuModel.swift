@@ -3,28 +3,12 @@ import Observation
 
 public enum Phase: Sendable { case idle, checking, starting, recording, stopping, saving }
 
-struct Duck {
-  var since: TimeInterval?
-  var invited = false
-  mutating func reset() { self = Duck() }
-
-  mutating func update(now: TimeInterval, eligible: Bool, verified: Bool) -> Bool {
-    guard eligible else {
-      reset()
-      return false
-    }
-    if since == nil { since = now }
-    guard !invited, now - (since ?? now) >= 3600 else { return false }
-    if verified { invited = true }
-    return !invited
-  }
-}
-
 @MainActor @Observable public final class MenuModel {
   public private(set) var configuration: Configuration
   public let forcedViewOnly: Bool
   public var viewOnly: Bool { forcedViewOnly || configuration.viewOnly }
   public private(set) var status: Status?
+  public private(set) var checkedConnection = false
   public private(set) var devices: Devices?
   public private(set) var phase = Phase.idle
   public private(set) var source: Source?
@@ -68,8 +52,6 @@ struct Duck {
     if show { refresh() }
   }
 
-  public var duckEnabled = false { didSet { later() } }
-  public var invited: Bool { duck.invited }
   public var canStart: Bool {
     !viewOnly && phase == .idle && !quitting && !sleeping && !working
       && status?.permitsStart == true
@@ -86,7 +68,6 @@ struct Duck {
   private let now: @MainActor () -> TimeInterval
   private var readyTime: TimeInterval?
   private var stopTime: TimeInterval?
-  private var duck = Duck()
   private var sleeping = false
   private var generation = 0
   private var lastQuery = -Double.infinity
@@ -97,7 +78,6 @@ struct Duck {
   private var session: Int?
   private var input: Pipe?
   private var lines = Lines()
-  private var fromDuck = false
   private var ended = false
 
   public convenience init(configuration: Configuration) {
@@ -119,7 +99,6 @@ struct Duck {
 
   private func invalidate() {
     generation += 1
-    duck.reset()
     message = nil
     warning = nil
     diagnostics = nil
@@ -130,6 +109,7 @@ struct Duck {
     invalidate()
     setPreviewExpanded(false)
     configuration = value
+    checkedConnection = false
     status = nil
     devices = nil
     refresh(devices: true)
@@ -146,45 +126,23 @@ struct Duck {
 
   public func sleep() {
     sleeping = true
-    duck.reset()
     stop()
   }
 
   public func wake() {
     sleeping = false
-    duck.reset()
     refresh(devices: visible)
   }
 
   public func requestQuit() {
     quitting = true
-    duck.reset()
     stop()
-  }
-
-  public func later() {
-    duck.reset()
-    checkDuck(verified: false)
-  }
-
-  private var quiet: Bool {
-    !hasProblem && status?.pendingChunks == 0 && status?.processingChunks == 0
-      && devices?.mic != nil && !preferredMicUnavailable
-  }
-
-  private func checkDuck(verified: Bool) {
-    if duck.update(now: now(), eligible: duckEnabled && canStart && quiet, verified: verified),
-      !querying
-    {
-      refresh(devices: true)
-    }
   }
 
   public func tick() {
     if let readyTime { elapsed = max(0, Int(now() - readyTime)) }
     if let stopTime, now() - stopTime > 30 { message = "保存処理を待っています" }
     guard !sleeping && !quitting else { return }
-    checkDuck(verified: false)
     let busy =
       viewOnly || working || (status?.activeSessions ?? 0) > 0
       || (status?.pendingChunks ?? 0) > 0 || (status?.processingChunks ?? 0) > 0
@@ -226,10 +184,10 @@ struct Duck {
       }
       let output = try? await runner.run(config, args, input: nil, receive: nil)
       guard token == generation, !quitting, !sleeping else { return }
+      checkedConnection = true
       guard let output, output.code == 0, var snapshot = try? Status.parse(output.stdout) else {
         status = nil
         devices = nil
-        duck.reset()
         if phase == .checking { cancelCheck() }
         return
       }
@@ -238,8 +196,7 @@ struct Duck {
       if listing { devices = snapshot.devices }
       if phase == .checking && listing {
         guard !viewOnly, snapshot.permitsStart,
-          let mic = devices?.mic, preference.isEmpty || preference == mic.uid,
-          !fromDuck || quiet
+          let mic = devices?.mic, preference.isEmpty || preference == mic.uid
         else {
           cancelCheck()
           message = "開始できません。録音状態とマイク候補を確認してください。"
@@ -247,15 +204,13 @@ struct Duck {
         }
         launch(token: token)
       }
-      checkDuck(verified: listing)
     }
   }
 
-  public func start(duck useDuck: Bool = false) {
-    guard canStart, !useDuck || invited, selected == .mic || selected == .both else { return }
+  public func start() {
+    guard canStart, selected == .mic || selected == .both else { return }
     invalidate()
-    source = useDuck ? .mic : selected
-    fromDuck = useDuck
+    source = selected
     phase = .checking
     elapsed = 0
     refresh(devices: true)
@@ -284,7 +239,7 @@ struct Duck {
     // Neither a status probe nor a worker may keep this writer alive after our death.
     guard fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC) != -1 else {
       cancelCheck()
-      message = "録音用のパイプを開けませんでした"
+      message = "録音の準備ができませんでした"
       return
     }
     input = pipe
@@ -311,7 +266,7 @@ struct Duck {
         message =
           !lines.complete || (!cancelledBeforeReady && !ended)
           ? "録音の終了を確認できませんでした" : nil
-      case 2: message = "CLI のバージョンを確認してください"
+      case 2: message = "Mika 本体のバージョンを確認してください"
       case 3: message = "音声は保存済みです。文字起こしに残件または失敗があります"
       default: message = "録音または保存を確認できませんでした。診断を確認してください"
       }
@@ -350,7 +305,7 @@ struct Duck {
         }
       }
     } catch {
-      warning = "録音イベントを読み取れないため停止します"
+      warning = "録音状態を確認できないため停止します"
       stop()
     }
   }
@@ -358,12 +313,11 @@ struct Duck {
   public func processQueue() {
     guard canStart, (status?.pendingChunks ?? 0) > 0 else { return }
     working = true
-    duck.reset()
     Task {
       let output = try? await runner.run(
         configuration, ["worker", "--once"], input: nil, receive: nil)
       working = false
-      message = output?.code == 0 ? nil : "別の worker の稼働状況と診断を確認してください"
+      message = output?.code == 0 ? nil : "文字起こしを開始できませんでした。ほかで処理中か、診断で確認してください。"
       refresh()
     }
   }

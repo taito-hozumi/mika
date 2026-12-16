@@ -10,6 +10,7 @@ struct SettingsView: View {
   let back: () -> Void
   @State private var draft: Configuration
   @State private var candidates: [Configuration] = []
+  @State private var showAdvanced: Bool
   @State private var showPaths = false
   private let prefs = UserDefaults.standard
 
@@ -19,6 +20,7 @@ struct SettingsView: View {
     self.section = section
     self.back = back
     _draft = State(initialValue: model.configuration)
+    _showAdvanced = State(initialValue: model.configuration.executable.isEmpty)
   }
 
   var body: some View {
@@ -39,18 +41,20 @@ struct SettingsView: View {
       ScrollViewReader { proxy in
         ScrollView {
           VStack(spacing: 14) {
-            if !model.viewOnly {
+            group("Mika 本体との接続", "link") { environment }.id(SettingsSection.environment)
+            if !model.viewOnly && model.status != nil {
               group("マイク入力", "mic.fill") { microphone }.id(SettingsSection.microphone)
             }
             group("アプリ動作", "switch.2") { behavior }
-            group("環境", "terminal") { environment }.id(SettingsSection.environment)
-            group("診断", "stethoscope") { diagnostics }.id(SettingsSection.diagnostics)
+            if !model.configuration.executable.isEmpty {
+              group("診断", "stethoscope") { diagnostics }.id(SettingsSection.diagnostics)
+            }
           }
           .padding(14)
         }
         .onAppear {
           candidates = model.configuration.candidates()
-          if section != .microphone { proxy.scrollTo(section, anchor: .top) }
+          if section != .environment { proxy.scrollTo(section, anchor: .top) }
         }
         .onChange(of: model.diagnostics) { _, result in
           if result != nil { proxy.scrollTo("output", anchor: .bottom) }
@@ -111,7 +115,7 @@ struct SettingsView: View {
         Text("仮想入力の音源は確認できません").font(.caption).foregroundStyle(.orange)
       }
     } else {
-      Text("マイク候補なし。録音ヘルパーと入力機器を確認してください。")
+      Text("使用できるマイクがありません。マイクの接続と録音の設定を確認してください。")
         .font(.caption).foregroundStyle(.secondary)
     }
   }
@@ -124,12 +128,6 @@ struct SettingsView: View {
 
   private var behavior: some View {
     VStack(alignment: .leading, spacing: 9) {
-      if !model.viewOnly {
-        setting("ひとことのお誘い（待機 60 分後）", isOn: $model.duckEnabled)
-          .control("invite", "ひとことのお誘い")
-          .onChange(of: model.duckEnabled) { _, value in prefs.set(value, forKey: "invite") }
-        Divider()
-      }
       setting(
         "ログイン時に起動",
         isOn: Binding(
@@ -162,7 +160,49 @@ struct SettingsView: View {
       && (!candidates.contains { $0.executable == draft.executable } || draft.trustedCandidate)
   }
 
+  private var connectionStatus: String {
+    if model.configuration.executable.isEmpty { return "未接続" }
+    guard model.status != nil else { return model.checkedConnection ? "接続できません" : "確認中…" }
+    return model.viewOnly ? "接続済み（閲覧専用）" : "接続済み"
+  }
+
   @ViewBuilder private var environment: some View {
+    LabeledContent("接続状態", value: connectionStatus)
+    if model.configuration.executable.isEmpty {
+      Text("導入ガイドに沿って Mika 本体を設定し、アプリを開き直してください。設定済みなら下の欄から手動で選べます。")
+        .font(.callout).fixedSize(horizontal: false, vertical: true)
+    }
+    DisclosureGroup("上級者向け設定（CLI・環境変数）", isExpanded: $showAdvanced) {
+      VStack(alignment: .leading, spacing: 9) {
+        advanced
+      }.padding(.top, 6)
+    }
+    .font(.callout).control("advanced", "上級者向け設定（CLI・環境変数）")
+    if !draft.executable.isEmpty || model.forcedViewOnly {
+      setting("閲覧専用", isOn: model.forcedViewOnly ? .constant(true) : $draft.viewOnly)
+        .toggleStyle(.switch).controlSize(.small)
+        .control("viewOnly", "閲覧専用モードを切り替える")
+        .disabled(model.forcedViewOnly || !model.canQuit || model.diagnosing)
+      Text(model.forcedViewOnly ? "起動時の指定により閲覧専用です。" : "オンにすると、このアプリから録音や文字起こしを開始できません。")
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+    if showAdvanced || draft != model.configuration {
+      if !valid && !draft.executable.isEmpty {
+        Text("上級者向け設定で、実行ファイルと保存先のパスを確認してください。")
+          .font(.caption).foregroundStyle(.orange)
+      }
+      Button("保存して状態を確認") {
+        guard model.canQuit, !model.diagnosing, valid else { return }
+        draft.save(to: prefs)
+        model.configure(draft)
+        back()
+      }
+      .control("apply", "接続設定を保存して状態を確認")
+      .buttonStyle(.borderedProminent).disabled(!valid || model.diagnosing || !model.canQuit)
+    }
+  }
+
+  @ViewBuilder private var advanced: some View {
     Text("Mika CLI（.venv/bin/mika）").font(.callout.weight(.medium))
     if !candidates.isEmpty {
       Text("候補を選び、保存先を確認してから保存してください。").font(.caption)
@@ -200,27 +240,7 @@ struct SettingsView: View {
         }.padding(.top, 4)
       }
     }
-    .font(.callout).accessibilityIdentifier("mika.environment")
-    setting("閲覧専用", isOn: model.forcedViewOnly ? .constant(true) : $draft.viewOnly)
-      .toggleStyle(.switch).controlSize(.small)
-      .control("viewOnly", "閲覧専用モードを切り替える")
-      .disabled(model.forcedViewOnly || !model.canQuit || model.diagnosing)
-    Text(model.forcedViewOnly ? "MIKA_VIEW_ONLY により有効です。" : "保存すると録音操作と手動の文字起こしを無効にします。")
-      .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-    if !valid && !draft.executable.isEmpty {
-      Text("実行可能な CLI と、環境変数の絶対パスを確認してください。")
-        .font(.caption).foregroundStyle(.orange)
-    }
-    Button("保存して状態を確認") {
-      guard model.canQuit, !model.diagnosing, valid else { return }
-      prefs.set(draft.executable, forKey: "cli")
-      prefs.set(draft.overrides, forKey: "environment")
-      prefs.set(draft.viewOnly, forKey: "viewOnly")
-      model.configure(draft)
-      back()
-    }
-    .control("apply", "CLI 設定を保存して状態を確認")
-    .buttonStyle(.borderedProminent).disabled(!valid || model.diagnosing || !model.canQuit)
+    .font(.callout).control("environment", "カスタム環境変数")
     Divider()
     Button {
       if let dir = model.status?.configDir { NSWorkspace.shared.open(URL(fileURLWithPath: dir)) }
@@ -241,18 +261,15 @@ struct SettingsView: View {
       )
       .font(.callout).monospacedDigit()
     }
-    if !model.configuration.executable.isEmpty {
-      ForEach(Array(model.notices.enumerated()), id: \.offset) { _, item in
-        Text(item).font(.callout).textSelection(.enabled).fixedSize(
-          horizontal: false, vertical: true)
-      }
+    ForEach(Array(model.notices.enumerated()), id: \.offset) { _, item in
+      Text(item).font(.callout).textSelection(.enabled).fixedSize(
+        horizontal: false, vertical: true)
     }
     if !model.viewOnly {
       HStack {
         Button("診断を実行") { model.diagnose() }.control("doctor", "診断を実行")
           .disabled(model.diagnosing || model.configuration.executable.isEmpty)
         if model.diagnosing { ProgressView().controlSize(.small) }
-        Text("mika doctor").font(.caption.monospaced()).foregroundStyle(.secondary)
       }
     }
     if let result = model.diagnostics {

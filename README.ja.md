@@ -58,7 +58,7 @@ uv sync --locked --extra asr --extra mcp --extra setup
 | 画面文脈（録音中の前面アプリと各画面に表示されたアプリ） | 既定 OFF。許可したアプリのタイトル取得と MCP への公開は個別に設定 |
 | Mac 2 台での連携録音 | 未実装 |
 
-CLI と録音ヘルパーのセットアップ後、リポジトリ直下で `./menubar/scripts/package-app.sh --dmg` を実行すると、`menubar/.build/` にアドホック署名の `Mika.app` と `Mika-0.3.0.dmg` ができます。`mika init --write-cli` でこの環境を候補にできます。アプリの詳細設定で CLI 候補を選び、保存先を確認して「保存して状態を確認」を押します。保存済みの設定が自動で切り替わることはありません。
+CLI と録音ヘルパーのセットアップ後、リポジトリ直下で `./menubar/scripts/package-app.sh --dmg` を実行すると、`menubar/.build/` にアドホック署名の `Mika.app` と `Mika-0.3.0.dmg` ができます。起動前に `mika init --write-cli` を実行してください。接続先が未設定なら、アプリは `cli.json` の安全性を確認し、自動で接続先を保存して状態を表示します。手動で選ぶ場合は「詳細設定」の「上級者向け設定（CLI・環境変数）」を開きます。
 
 ## 詳細ガイド
 

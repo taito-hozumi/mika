@@ -13,7 +13,6 @@ struct MikaMenuApp: App {
       let model = delegate.model
       HStack(spacing: 3) {
         Image(systemName: model.symbol)
-        if model.invited { Text("🐤") }
         if model.capturing && model.hasProblem { Image(systemName: "exclamationmark.triangle") }
         if model.phase == .recording {
           Text(model.clock).monospacedDigit()
@@ -56,14 +55,9 @@ struct MikaMenuApp: App {
 
   override init() {
     let prefs = UserDefaults.standard
-    let config = Configuration(
-      executable: prefs.string(forKey: "cli") ?? "",
-      overrides: prefs.dictionary(forKey: "environment") as? [String: String] ?? [:],
-      viewOnly: prefs.bool(forKey: "viewOnly"))
-    model = MenuModel(configuration: config)
+    model = MenuModel(configuration: .atLaunch(defaults: prefs))
     super.init()
     model.preference = prefs.string(forKey: "microphone") ?? ""
-    model.duckEnabled = prefs.bool(forKey: "invite")
     model.hidePreview = prefs.object(forKey: "hidePreview") as? Bool ?? true
   }
 
@@ -120,14 +114,15 @@ extension MenuModel {
     case .stopping: return "停止中"
     case .saving: return "保存処理中"
     case .idle:
-      guard let status else { return "状態不明" }
+      if configuration.executable.isEmpty { return "未接続" }
+      guard let status else { return checkedConnection ? "接続できません" : "接続を確認中" }
       if status.setup == .missing { return "初期設定が必要です" }
       switch status.recording.state {
       case .idle:
         if working || status.processingChunks > 0 { return "文字起こし中" }
         return status.pendingChunks > 0 ? "文字起こし待ち" : "待機中"
       case .external: return "外部録音中"
-      case .recording: return "別の CLI で録音中"
+      case .recording: return "別のプロセスで録音中"
       case .starting: return "外部で開始中"
       case .stopping: return "外部で停止中"
       case .unknown: return "録音状態不明"

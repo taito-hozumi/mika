@@ -56,17 +56,15 @@ struct Panel: View {
       } setup: {
         open(.environment)
       }
-      if model.invited && model.canStart { invitation }
-      if !model.viewOnly && model.status?.recording.state != .external {
-        SourceCards(model: model)
-      }
-      if unconfigured {
-        Text("セットアップ済みの .venv/bin/mika を選択してください。")
-          .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-      } else {
+      if !unconfigured {
+        let showInputs = !model.viewOnly && model.status != nil && model.status?.recording.state != .external
+        if showInputs {
+          SourceCards(model: model)
+        }
         if let notice = model.notices.first {
+          let disconnected = model.status == nil
           Button {
-            open(.diagnostics)
+            open(disconnected ? .environment : .diagnostics)
           } label: {
             HStack {
               Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -76,12 +74,10 @@ struct Panel: View {
             }
             .font(.caption).padding(9).background(.orange.opacity(0.1), in: .rect(cornerRadius: 9))
           }
-          .buttonStyle(.plain).control("notice", notice + "、診断を開く")
+          .buttonStyle(.plain).control("notice", notice + (disconnected ? "、接続設定を開く" : "、診断を開く"))
         }
         VStack(spacing: 0) {
-          if !model.viewOnly && model.status?.recording.state != .external {
-            inputRow
-          }
+          if showInputs { inputRow }
           if let status = model.status, status.setup == .ready {
             queueRow(status)
           }
@@ -92,11 +88,13 @@ struct Panel: View {
         }.padding(.horizontal, 11).surface()
       }
       HStack {
-        Button {
-          open(unconfigured ? .environment : .microphone)
-        } label: {
-          Label("詳細設定", systemImage: "gearshape")
-        }.control("settings", "詳細設定を開く")
+        if !unconfigured {
+          Button {
+            open(.environment)
+          } label: {
+            Label("詳細設定", systemImage: "gearshape")
+          }.control("settings", "詳細設定を開く")
+        }
         Spacer()
         Button("終了") { NSApp.terminate(nil) }.control("quit", "Mika を終了")
       }
@@ -104,21 +102,6 @@ struct Panel: View {
       .padding(.horizontal, 5).padding(.vertical, 2)
     }
     .padding(12).frame(width: 324)
-  }
-
-  private var invitation: some View {
-    VStack(alignment: .leading, spacing: 9) {
-      Label("今なに考えてる？ ひとこと残す？", systemImage: "bubble.left.fill")
-        .font(.system(size: 12, weight: .semibold))
-      HStack {
-        Button("マイクだけで開始") { model.start(duck: true) }
-          .buttonStyle(.borderedProminent).tint(.indigo)
-          .control("duck.start", "マイクだけでひとことを録音")
-        Spacer()
-        Button("あとで") { model.later() }.control("duck.later", "ひとことはあとで")
-      }.controlSize(.small)
-    }
-    .padding(11).background(.indigo.opacity(0.1), in: .rect(cornerRadius: 12))
   }
 
   private var inputRow: some View {
@@ -224,13 +207,14 @@ extension MenuModel {
   var notices: [String] {
     var items = [message, warning].compactMap { $0 }
     guard let status else {
-      return items + ["状態を取得できません。CLI の場所を確認してください。"]
+      if checkedConnection { items.append("Mika 本体に接続できません。接続設定を確認してください。") }
+      return items
     }
     if status.setup == .missing {
-      items.append("導入手順に従って mika setup を実行してください。")
+      items.append("導入ガイドに沿って Mika 本体の初期設定を完了してください。")
     } else if status.recording.state == .unknown {
       items.append(
-        "未終了 \(status.activeSessions) 件。診断後、mika worker または mika setup で中断分の回復を確認してください。")
+        "終了を確認できない録音が \(status.activeSessions) 件あります。録音状態を確認してください。")
     }
     for item in status.warnings
     where item.code != "session_unverified" && !items.contains(item.message) {

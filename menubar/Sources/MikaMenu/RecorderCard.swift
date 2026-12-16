@@ -96,39 +96,47 @@ struct RecorderCard: View {
           Circle().fill(indicator).frame(width: 7, height: 7)
             .shadow(color: indicator.opacity(0.7), radius: 4)
         }
-        Text(unconfigured ? "初期設定" : model.headline).font(.system(size: 12, weight: .medium))
+        Text(model.headline).font(.system(size: 12, weight: .medium))
+          .lineLimit(1).minimumScaleFactor(0.85)
       }
-      ActivityWave(live: live).frame(height: 32)
-      HStack {
-        // An external session has no local timer or stop control.
-        if model.phase == .idle, model.status?.recording.state == .external {
-          if let timestamp = model.status?.lastAudioAt {
-            let date = Date(timeIntervalSince1970: timestamp)
-            TimelineView(.periodic(from: .now, by: 30)) { timeline in
-              let minutes = floor(max(0, timeline.date.timeIntervalSince(date)) / 60)
-              let age = minutes < 1 ? "1分以内" : "\(minutes.formatted())分前"
-              Text("最終到着 \(age) ／ \(date, format: .dateTime.hour().minute().second())")
-                .font(.callout).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
-                .help(date.formatted())
+      if unconfigured {
+        Text("Mika 本体がまだ接続されていません")
+          .font(.headline).fixedSize(horizontal: false, vertical: true).padding(.vertical, 6)
+        Button(action: setup) { Label("設定を開く", systemImage: "gearshape") }
+          .buttonStyle(TransportButton()).control("setup", "Mika の接続設定を開く")
+      } else if model.status != nil || model.phase != .idle {
+        ActivityWave(live: live).frame(height: 32)
+        HStack {
+          // An external session has no local timer or stop control.
+          if model.phase == .idle, model.status?.recording.state == .external {
+            if let timestamp = model.status?.lastAudioAt {
+              let date = Date(timeIntervalSince1970: timestamp)
+              TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                let minutes = floor(max(0, timeline.date.timeIntervalSince(date)) / 60)
+                let age = minutes < 1 ? "1分以内" : "\(minutes.formatted())分前"
+                Text("最終到着 \(age) ／ \(date, format: .dateTime.hour().minute().second())")
+                  .font(.callout).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                  .help(date.formatted())
+              }
+            } else {
+              Text("最初の音声を待っています").font(.callout)
             }
+          } else if model.phase == .idle, model.status?.recording.source != nil {
+            Label("外部で管理", systemImage: "lock.fill").font(.callout)
+          } else if model.viewOnly {
+            Label("状態を監視しています", systemImage: "eye").font(.callout)
           } else {
-            Text("最初の音声を待っています").font(.callout)
+            Text(model.phase == .idle ? "00:00:00" : model.clock)
+              .font(.system(size: 27, weight: .medium, design: .rounded)).monospacedDigit()
+              .contentTransition(.numericText()).minimumScaleFactor(0.75).lineLimit(1)
+              .accessibilityLabel("経過時間")
+              .accessibilityValue(model.phase == .idle ? "00:00:00" : model.clock)
           }
-        } else if model.phase == .idle, model.status?.recording.source != nil {
-          Label("外部で管理", systemImage: "lock.fill").font(.callout)
-        } else if model.viewOnly && !unconfigured {
-          Label("状態を監視しています", systemImage: "eye").font(.callout)
-        } else {
-          Text(model.phase == .idle ? "00:00:00" : model.clock)
-            .font(.system(size: 27, weight: .medium, design: .rounded)).monospacedDigit()
-            .contentTransition(.numericText()).minimumScaleFactor(0.75).lineLimit(1)
-            .accessibilityLabel("経過時間")
-            .accessibilityValue(model.phase == .idle ? "00:00:00" : model.clock)
+          Spacer()
+          action
         }
-        Spacer()
-        action
+        .frame(height: 35)
       }
-      .frame(height: 35)
     }
     .foregroundStyle(.white)
     .padding(.horizontal, 16).padding(.vertical, 13)
@@ -165,9 +173,6 @@ struct RecorderCard: View {
       }
       .buttonStyle(TransportButton(stop: true))
       .control("stop", "録音を停止または開始を取り消す")
-    } else if unconfigured {
-      Button(action: setup) { Label("CLI を選択", systemImage: "folder.fill") }
-        .buttonStyle(TransportButton()).control("setup", "Mika CLI の初期設定を開く")
     } else if !model.viewOnly && model.phase == .idle && model.status?.recording.source == nil {
       Button(action: start) { Label("録音開始", systemImage: "record.circle.fill") }
         .buttonStyle(TransportButton()).disabled(!model.canStart)

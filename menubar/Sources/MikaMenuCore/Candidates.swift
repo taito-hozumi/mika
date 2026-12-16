@@ -44,23 +44,44 @@ extension Configuration {
     return directory || (attributes[.size] as? Int ?? .max) <= 65536
   }
 
-  // Never search PATH or the current directory. Discovery only prepares editable drafts.
+  private static func trustedHint(home: URL) -> Configuration? {
+    let hint = home.appendingPathComponent("Library/Application Support/Mika/cli.json")
+    guard privateItem(hint.deletingLastPathComponent(), directory: true),
+      privateItem(hint, directory: false),
+      let data = try? Data(contentsOf: hint),
+      let suggestion = try? JSONDecoder().decode(Suggestion.self, from: data)
+    else { return nil }
+    let config = Configuration(
+      executable: suggestion.cli, overrides: suggestion.environment,
+      viewOnly: suggestion.viewOnly ?? false)
+    return config.trustedCandidate ? config : nil
+  }
+
+  public static func atLaunch(
+    defaults: UserDefaults, home: URL = FileManager.default.homeDirectoryForCurrentUser
+  ) -> Configuration {
+    let saved = Configuration(
+      executable: defaults.string(forKey: "cli") ?? "",
+      overrides: defaults.dictionary(forKey: "environment") as? [String: String] ?? [:],
+      viewOnly: defaults.bool(forKey: "viewOnly"))
+    guard saved.executable.isEmpty, let hint = trustedHint(home: home) else { return saved }
+    hint.save(to: defaults)
+    return hint
+  }
+
+  public func save(to defaults: UserDefaults) {
+    defaults.set(overrides, forKey: "environment")
+    defaults.set(viewOnly, forKey: "viewOnly")
+    defaults.set(executable, forKey: "cli")
+  }
+
+  // Only the private hint can be applied at launch. Other locations are manual choices.
   public func candidates(
     home: URL = FileManager.default.homeDirectoryForCurrentUser, app: URL = Bundle.main.bundleURL
   ) -> [Configuration] {
     guard executable.isEmpty, overrides.values.allSatisfy({ $0.isEmpty }) else { return [] }
     var found: [Configuration] = []
-    let hint = home.appendingPathComponent("Library/Application Support/Mika/cli.json")
-    if Self.privateItem(hint.deletingLastPathComponent(), directory: true),
-      Self.privateItem(hint, directory: false),
-      let data = try? Data(contentsOf: hint),
-      let suggestion = try? JSONDecoder().decode(Suggestion.self, from: data)
-    {
-      found.append(
-        .init(
-          executable: suggestion.cli, overrides: suggestion.environment,
-          viewOnly: suggestion.viewOnly ?? false))
-    }
+    if let hint = Self.trustedHint(home: home) { found.append(hint) }
     var dir = app.deletingLastPathComponent()
     while dir.path != "/" {
       if dir.lastPathComponent == "menubar",

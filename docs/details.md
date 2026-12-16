@@ -32,13 +32,15 @@ See [Known limitations](#known-limitations) before you rely on it.
 | Screen context (frontmost app and visible apps on each display while recording) | Off by default. Window titles for allowed apps and MCP access are separate opt-ins. |
 | Recording across two Macs | Not yet |
 
-After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.3.0.dmg` in `menubar/.build/`. Select this checkout’s `.venv/bin/mika` in the app settings.
+After setting up the CLI and recorder, run `./menubar/scripts/package-app.sh --dmg` from the repository root. It creates an ad-hoc signed `Mika.app` and `Mika-0.3.0.dmg` in `menubar/.build/`. Run `mika init --write-cli` before opening the app to register this checkout.
 
 To monitor an existing store, run `mika init --write-cli-only --view-only` with
 `MIKA_HOME` and `MIKA_CONFIG` set for that store. Use `--cli-path /absolute/path/to/mika`
 to suggest another executable. This only writes a private `cli.json` suggestion.
-It skips setup, migration and recovery. Review the candidate in Settings and save it.
-Saved configurations take precedence. You can also enable 閲覧専用 in Settings or
+It skips setup, migration and recovery. If no CLI is saved, the app checks the private
+hint and executable on launch, then saves the trusted configuration including view-only
+mode and requests status. For manual selection, expand 上級者向け設定（CLI・環境変数）
+in Settings. You can also enable 閲覧専用 in Settings or
 launch the app with `MIKA_VIEW_ONLY=1` to force status-only operation. Transcript
 previews are off by default and fetched only while explicitly expanded.
 
